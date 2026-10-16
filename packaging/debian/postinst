@@ -1,13 +1,14 @@
 #!/bin/sh
 # The system unit's enable and start are generated into the marker below.
-# The two user units are enabled for every user the way the distribution's
-# own are, so a login starts the helper and the tray; sessions already open
-# pick them up at their next login.
+# Only the session helper is enabled at login. Hosting and its tray are
+# started explicitly from the desktop launcher.
 set -e
 
-USER_UNITS="lowlat-session.service lowlat-tray.service"
+USER_UNITS="lowlat-session.service"
 
 if [ "$1" = "configure" ] || [ "$1" = "abort-upgrade" ] || [ "$1" = "abort-deconfigure" ] || [ "$1" = "abort-remove" ]; then
+    deb-systemd-helper --user disable lowlat-tray.service >/dev/null || true
+    systemctl disable --now lowlatd.service >/dev/null 2>&1 || true
     deb-systemd-helper --user unmask $USER_UNITS >/dev/null || true
     if deb-systemd-helper --user --quiet was-enabled $USER_UNITS; then
         deb-systemd-helper --user enable $USER_UNITS >/dev/null || true

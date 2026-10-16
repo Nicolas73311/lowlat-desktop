@@ -1,4 +1,4 @@
-# A user unit: starts with a graphical session and ends with it.
+# A user unit: opened manually by lowlat.desktop and ends with the session.
 [Unit]
 Description=lowlat tray
 PartOf=graphical-session.target
@@ -12,8 +12,8 @@ After=graphical-session.target
 
 [Service]
 ExecStart=/usr/bin/lowlatd tray
-# Quit from the menu is an exit of zero and stays quit; the tray is back at
-# the next login, or by hand: systemctl --user start lowlat-tray.
+# Quit stops hosting before exiting. The session helper keeps this unit
+# running whenever the host is active, without starting the host itself.
 Restart=on-failure
 RestartSec=2
 

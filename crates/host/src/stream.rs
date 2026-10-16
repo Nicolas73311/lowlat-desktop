@@ -224,6 +224,12 @@ const REFINE_FRAMES: u32 = 15;
 /// recoverable and a frozen screen forever is not.
 const HEARTBEAT_MS: f64 = 1000.0;
 
+/// Give clients using keyframe announcements a bounded catch-up point even
+/// when transport delivery is healthy and the decoder requests no refresh.
+/// Legacy clients rebuild their decoder on every keyframe, so they alone do
+/// not enable this cadence.
+const CATCH_UP_MS: f64 = 2000.0;
+
 /// How often the device is asked whether anything is still plugged into it.
 ///
 /// **Slow on purpose.** It walks every connector on the card, and the state it
@@ -335,6 +341,8 @@ struct Seat {
     /// Written by the guest's thread whenever the declaration changes, read by
     /// the loop when a reconfiguration is asked for.
     flags: AtomicU32,
+    /// Whether this guest understands the metadata used to skip a backlog.
+    announces_keyframes: AtomicU32,
     /// This guest asked for the encoder to be reinitialized.
     ///
     /// **Not the same as a refresh.** A refresh is a picture with no history
@@ -377,6 +385,7 @@ impl Seat {
             missed: AtomicU32::new(0),
             refresh: AtomicU32::new(0),
             flags: AtomicU32::new(0),
+            announces_keyframes: AtomicU32::new(0),
             reconfigure: AtomicU32::new(0),
             kick: AtomicI32::new(0),
             audio: Ring::new(),
@@ -574,6 +583,8 @@ pub(crate) struct Shared {
     /// pass. Cleared when the captured output moves, because the next device
     /// is owed the question afresh.
     refused: AtomicU32,
+    /// Codec preferences disabled by the operator, independent of the device.
+    disabled_video_flags: AtomicU32,
 }
 
 /// The pointer as a guest needs to report it, in the captured picture's own
@@ -978,7 +989,7 @@ struct TimingCells {
 /// touches the frame path.
 #[derive(Debug, Default)]
 struct RefreshCells {
-    cells: [AtomicU32; 7],
+    cells: [AtomicU32; 8],
 }
 
 impl RefreshCells {
@@ -990,7 +1001,7 @@ impl RefreshCells {
 
     #[cfg(all(test, not(loom)))]
     fn read(&self) -> Refreshes {
-        let mut counts = [0u32; 7];
+        let mut counts = [0u32; 8];
         for (slot, cell) in counts.iter_mut().zip(&self.cells) {
             *slot = cell.load(Ordering::Relaxed);
         }
@@ -1319,6 +1330,7 @@ impl Stream {
             ten_bit: AtomicU32::new(0),
             chroma_444: AtomicU32::new(0),
             refused: AtomicU32::new(0),
+            disabled_video_flags: AtomicU32::new(0),
         });
         let (joins, arrivals) = mpsc::channel();
         let (outputs, asked) = mpsc::channel();
@@ -1427,6 +1439,19 @@ impl Stream {
         *held = video;
         drop(held);
         self.shared.video_asked.fetch_add(1, Ordering::Release);
+    }
+
+    /// Keep clients on H.264 when their HEVC decoder is incompatible.
+    /// Ten-bit is disabled with HEVC because this pipeline requires HEVC for it.
+    pub fn set_hevc_enabled(&self, enabled: bool) {
+        self.shared.disabled_video_flags.store(
+            if enabled {
+                0
+            } else {
+                lowlat_core::init::FLAG_HEVC | lowlat_core::init::FLAG_10BIT
+            },
+            Ordering::Relaxed,
+        );
     }
 
     /// What the stream is running at now.
@@ -1552,6 +1577,7 @@ impl Seats {
                 // consensus as whatever the last occupant could decode, until
                 // its own initialization landed.
                 seat.flags.store(0, Ordering::Relaxed);
+                seat.announces_keyframes.store(0, Ordering::Relaxed);
                 seat.reconfigure.store(0, Ordering::Relaxed);
                 seat.kick.store(0, Ordering::Relaxed);
                 // **Cleared with the rest of the declaration**, or an arriving
@@ -1803,6 +1829,14 @@ impl SeatHold {
     pub fn request_refresh(&self) {
         if let Some(seat) = self.shared.seats.get(self.index) {
             seat.refresh.store(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Enable periodic recovery pictures for the newer video protocol.
+    pub fn set_keyframe_announcements(&self, enabled: bool) {
+        if let Some(seat) = self.shared.seats.get(self.index) {
+            seat.announces_keyframes
+                .store(u32::from(enabled), Ordering::Relaxed);
         }
     }
 
@@ -3690,6 +3724,7 @@ fn encode_loop<E: Encoder + FromDevice>(
     let mut next_frame_ms = 0.0f64;
     let mut previous_submit: Option<lowlat_common::clock::Time> = None;
     let mut force_keyframe = false;
+    let mut last_keyframe_ms = 0.0;
     // When a picture was last actually submitted, which is what the heartbeat
     // measures from. Starts long ago, so the first frame is never suppressed.
     let mut forced_ms = f64::MIN;
@@ -4164,6 +4199,19 @@ fn encode_loop<E: Encoder + FromDevice>(
                 }
             }
 
+            if now_ms - last_keyframe_ms >= CATCH_UP_MS
+                && active.iter().any(|guest| {
+                    shared.seats[guest.seat]
+                        .announces_keyframes
+                        .load(Ordering::Relaxed)
+                        != 0
+                })
+                && gate.request_keyframe(now_ms) == Keyframe::Request
+            {
+                force_keyframe = true;
+                refreshes.periodic = refreshes.periodic.saturating_add(1);
+            }
+
             // **A picture nobody needs is not submitted.** Everything below
             // this -- the encoder, the packetisation, the encryption, the wire
             // -- exists to carry a difference, and there is none.
@@ -4226,6 +4274,7 @@ fn encode_loop<E: Encoder + FromDevice>(
             if queued {
                 if refreshing {
                     refreshes.sent = refreshes.sent.saturating_add(1);
+                    last_keyframe_ms = now_ms;
                 }
                 force_keyframe = false;
                 if let Some(previous) = previous_submit {
@@ -4280,7 +4329,7 @@ fn encode_loop<E: Encoder + FromDevice>(
                     // read off it directly.
                     lowlat_common::log_info!(
                         "stream: refresh over {} frames sent={} no_slot={} too_large={} \
-                         no_room={} asked={} reinit={} starved={}",
+                         no_room={} asked={} reinit={} starved={} periodic={}",
                         REPORT_FRAMES,
                         refreshes.sent,
                         refreshes.no_slot,
@@ -4289,6 +4338,7 @@ fn encode_loop<E: Encoder + FromDevice>(
                         refreshes.asked,
                         refreshes.reinit,
                         refreshes.starved,
+                        refreshes.periodic,
                     );
                     // **Who the loop believes it is serving, beside what the
                     // seats say.** A guest that is connected and receiving
@@ -4558,7 +4608,7 @@ fn consensus(shared: &Shared, active: &[Active]) -> u32 {
             flags = Some(flags.map_or(declared, |all| all & declared));
         }
     }
-    flags.unwrap_or(0)
+    flags.unwrap_or(0) & !shared.disabled_video_flags.load(Ordering::Relaxed)
 }
 
 /// Whether any guest has asked for a refresh, clearing the requests.
@@ -4686,13 +4736,15 @@ struct Refreshes {
     /// Passes that found no pool slot, whether or not one was granted. The
     /// pressure behind `no_slot`, which the throttle otherwise hides.
     starved: u32,
+    /// Scheduled recovery point for clients using keyframe announcements.
+    periodic: u32,
 }
 
 impl Refreshes {
     /// **Order is the wire between [`RefreshCells`] and this**, so the two
     /// conversions are written together and a field added to one without the
     /// other does not compile.
-    fn counts(&self) -> [u32; 7] {
+    fn counts(&self) -> [u32; 8] {
         [
             self.sent,
             self.no_slot,
@@ -4701,12 +4753,22 @@ impl Refreshes {
             self.asked,
             self.reinit,
             self.starved,
+            self.periodic,
         ]
     }
 
     #[cfg(all(test, not(loom)))]
-    fn from_counts(counts: [u32; 7]) -> Self {
-        let [sent, no_slot, too_large, no_room, asked, reinit, starved] = counts;
+    fn from_counts(counts: [u32; 8]) -> Self {
+        let [
+            sent,
+            no_slot,
+            too_large,
+            no_room,
+            asked,
+            reinit,
+            starved,
+            periodic,
+        ] = counts;
         Self {
             sent,
             no_slot,
@@ -4715,6 +4777,7 @@ impl Refreshes {
             asked,
             reinit,
             starved,
+            periodic,
         }
     }
 }
@@ -5144,6 +5207,7 @@ mod tests {
                 ten_bit: AtomicU32::new(0),
                 chroma_444: AtomicU32::new(0),
                 refused: AtomicU32::new(0),
+                disabled_video_flags: AtomicU32::new(0),
             });
             let (joins, arrivals) = mpsc::channel();
             let forced = Arc::new(AtomicU32::new(0));
@@ -5220,6 +5284,7 @@ mod tests {
             ten_bit: AtomicU32::new(0),
             chroma_444: AtomicU32::new(0),
             refused: AtomicU32::new(0),
+            disabled_video_flags: AtomicU32::new(0),
         });
         let (joins, arrivals) = mpsc::channel();
         let stream = Stream {
@@ -5555,6 +5620,7 @@ mod tests {
             ten_bit: AtomicU32::new(0),
             chroma_444: AtomicU32::new(0),
             refused: AtomicU32::new(0),
+            disabled_video_flags: AtomicU32::new(0),
         });
         let (outputs, asked) = mpsc::channel();
         let stream = Stream {
@@ -5764,6 +5830,45 @@ mod tests {
         // Vacuously everything is the wrong answer: it would configure a
         // stream from nobody's declaration at all.
         assert_eq!(consensus(&shared, &[]), 0, "no seats claimed everything");
+    }
+
+    #[test]
+    fn disabling_hevc_serves_a_requesting_client_without_rebuilding_for_hevc() {
+        let (shared, stream, arrivals) = parked();
+        stream.set_hevc_enabled(false);
+        let held = stream
+            .seats()
+            .take(wake_handle(), wake_handle())
+            .expect("a seat");
+        held.declare(
+            lowlat_core::init::FLAG_FULL_RANGE
+                | lowlat_core::init::FLAG_HEVC
+                | lowlat_core::init::FLAG_10BIT,
+        );
+        held.request_reconfigure();
+        let ticker = watcher(&shared, |shared| shared.seats[0].ring.pop().is_some());
+        let exit = encode_loop(
+            &shared,
+            &arrivals,
+            test_config(Codec::H264),
+            &mut Roster::default(),
+            &mut fake_encoder(),
+            None,
+        );
+        assert!(
+            ticker.join().expect("ticker"),
+            "no frame reached the client"
+        );
+        assert_eq!(exit, Exit::Stopped, "client preference overrode H.264 mode");
+        assert_eq!(
+            consensus(&shared, &[seat_of(0)]),
+            lowlat_core::init::FLAG_FULL_RANGE,
+        );
+        stream.set_hevc_enabled(true);
+        assert_ne!(
+            consensus(&shared, &[seat_of(0)]) & lowlat_core::init::FLAG_HEVC,
+            0
+        );
     }
 
     /// **A seat that has not declared yet is not a vote against everything.**
@@ -6940,6 +7045,24 @@ mod tests {
         });
     }
 
+    #[test]
+    fn modern_clients_get_recovery_points_without_requesting_them() {
+        for enabled in [false, true] {
+            let harness = Harness::start();
+            let seat = harness.seat();
+            seat.set_keyframe_announcements(enabled);
+            let began = std::time::Instant::now();
+            // Keep draining so pressure cannot be mistaken for the scheduled
+            // refresh. Observe the encoder directly, before a report is due.
+            while began.elapsed() < std::time::Duration::from_millis(2800) {
+                while seat.next_frame().is_some() {}
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let forced = harness.forced.load(Ordering::Relaxed);
+            assert_eq!(forced >= 2, enabled, "forced={forced}, enabled={enabled}");
+        }
+    }
+
     /// **The loop empties a leaving seat's ring, and nothing else can.** The
     /// guest stops touching the ring before it is marked, so a push already in
     /// flight lands after that; every index left there is a pool slot that
@@ -7134,7 +7257,9 @@ mod tests {
             // The third encoder is only ever chosen over an unnamed backend
             // on a real output, so a dump of its stream leaves the backend
             // unnamed and lets the preference decide.
-            backend: if std::env::var("LOWLAT_VULKAN_ENCODE").is_ok_and(|v| v == "1") {
+            backend: if std::env::var("LOWLAT_BACKEND").is_ok_and(|v| v == "vendor") {
+                Some(Backend::Vendor)
+            } else if std::env::var("LOWLAT_VULKAN_ENCODE").is_ok_and(|v| v == "1") {
                 None
             } else {
                 Some(Backend::Open)
@@ -7152,6 +7277,7 @@ mod tests {
             )
             .expect("a free seat");
 
+        seat.set_keyframe_announcements(std::env::var("LOWLAT_ANNOUNCES").is_ok());
         let mut out = Vec::new();
         let mut sizes = Vec::new();
         until_within(30_000.0, "frames", || {
@@ -7167,7 +7293,11 @@ mod tests {
         // One access-unit length per line, so a consumer can feed a decoder
         // the way a guest's loop does rather than as one stream.
         let index: String = sizes.iter().map(|(len, _)| format!("{len}\n")).collect();
-        std::fs::write("/tmp/lowlat-seat.idx", index).expect("write index");
+        std::fs::write(std::path::Path::new(&path).with_extension("idx"), index)
+            .expect("write index");
+        if std::env::var("LOWLAT_ANNOUNCES").is_ok() {
+            assert!(sizes.iter().filter(|(_, key)| *key).count() >= 3);
+        }
         let body = 1193usize;
         let fragments = |len: usize| (len + 10 + 4).div_ceil(body);
         let multi = sizes.iter().filter(|(len, _)| fragments(*len) > 1).count();

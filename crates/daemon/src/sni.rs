@@ -45,6 +45,13 @@ pub(crate) struct Shown {
     pub(crate) bitrate_mbps: u32,
     pub(crate) codec: String,
     pub(crate) guests: Vec<Guest>,
+    pub(crate) approval: Option<Request>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Request {
+    pub(crate) id: u64,
+    pub(crate) label: String,
 }
 
 /// One seated guest, as a person would want it described.
@@ -56,6 +63,9 @@ pub(crate) struct Guest {
     pub(crate) name: String,
     /// Whether its media path is up: seated is not connected.
     pub(crate) connected: bool,
+    pub(crate) gamepad: bool,
+    pub(crate) keyboard: bool,
+    pub(crate) mouse: bool,
 }
 
 impl Guest {
@@ -73,6 +83,12 @@ impl Guest {
 impl Shown {
     /// Take what the service said, keeping whether it is there.
     pub(crate) fn read(&mut self, state: &serde_json::Value) {
+        self.approval = state.get("approval").and_then(|request| {
+            Some(Request {
+                id: request.get("id")?.as_u64()?,
+                label: request.get("label")?.as_str()?.to_string(),
+            })
+        });
         let text = |field: &str| {
             state
                 .get(field)
@@ -115,6 +131,9 @@ impl Shown {
                                 .unwrap_or_default()
                                 .to_string(),
                             connected: flag("connected"),
+                            gamepad: flag("gamepad"),
+                            keyboard: flag("keyboard"),
+                            mouse: flag("mouse"),
                         })
                     })
                     .collect()
@@ -124,10 +143,10 @@ impl Shown {
 
     /// The desktop's word for whether this deserves a place in the panel.
     ///
-    /// **Passive without a service**, which is the convention: the item is
-    /// there but asks for nothing, so the panel may fold it away.
+    /// An explicitly opened tray stays accessible even with hosting stopped,
+    /// so its Start hosting and Quit controls remain available.
     fn status(&self) -> &'static str {
-        if self.connected { "Active" } else { "Passive" }
+        "Active"
     }
 
     /// One line saying what the host is doing.
@@ -137,10 +156,13 @@ impl Shown {
     /// unset is waiting on the display.
     fn line(&self) -> String {
         if !self.connected {
-            return "lowlatd is not running".to_string();
+            return "Hosting is off".to_string();
+        }
+        if let Some(request) = &self.approval {
+            return format!("Awaiting approval: {}", request.label);
         }
         if self.guests.is_empty() {
-            return "Idle, nobody connected".to_string();
+            return "Hosting is on, nobody connected".to_string();
         }
         let guests = format!(
             "{} guest{}",
@@ -161,7 +183,10 @@ impl Shown {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Click {
     Kick(u32),
+    Permission(u32, u8),
     Bitrate(u32),
+    StartHost,
+    StopHost,
     Quit,
 }
 
@@ -201,6 +226,8 @@ const STATUS: i32 = 1;
 const QUIT: i32 = 2;
 const RATES: i32 = 3;
 const NOBODY: i32 = 4;
+const HOST_CONTROL: i32 = 5;
+const GUESTS: i32 = 6;
 /// Separators, which need numbers too; counted up from here.
 const SEPARATOR_AT: i32 = 10;
 /// A rate entry is the rate in megabits past this, up to the next range.
@@ -208,12 +235,32 @@ const RATE_AT: i32 = 1000;
 const OFFERED_MBPS: [u32; 4] = [5, 10, 20, 50];
 /// A kick entry is the guest's number past this.
 const KICK_AT: i32 = 100_000;
+const GAMEPAD_AT: i32 = 200_000_000;
+const KEYBOARD_AT: i32 = 400_000_000;
+const MOUSE_AT: i32 = 600_000_000;
+const GUEST_AT: i32 = 800_000_000;
 
 /// What a clicked entry asks for, if it asks for anything.
-fn clicked(id: i32) -> Option<Click> {
+fn clicked(id: i32, hosting: bool) -> Option<Click> {
     match id {
         QUIT => Some(Click::Quit),
-        id if id >= KICK_AT => Some(Click::Kick(u32::try_from(id - KICK_AT).unwrap_or(0))),
+        HOST_CONTROL => Some(if hosting {
+            Click::StopHost
+        } else {
+            Click::StartHost
+        }),
+        id if (GAMEPAD_AT..KEYBOARD_AT).contains(&id) => {
+            Some(Click::Permission(u32::try_from(id - GAMEPAD_AT).ok()?, 0))
+        }
+        id if (KEYBOARD_AT..MOUSE_AT).contains(&id) => {
+            Some(Click::Permission(u32::try_from(id - KEYBOARD_AT).ok()?, 1))
+        }
+        id if (MOUSE_AT..GUEST_AT).contains(&id) => {
+            Some(Click::Permission(u32::try_from(id - MOUSE_AT).ok()?, 2))
+        }
+        id if (KICK_AT..GAMEPAD_AT).contains(&id) => {
+            Some(Click::Kick(u32::try_from(id - KICK_AT).unwrap_or(0)))
+        }
         id if (RATE_AT..KICK_AT).contains(&id) => {
             Some(Click::Bitrate(u32::try_from(id - RATE_AT).unwrap_or(0)))
         }
@@ -230,6 +277,7 @@ struct Entry {
     separator: bool,
     /// A radio button, and whether it is the one selected.
     radio: Option<bool>,
+    checkbox: bool,
     children: Vec<Entry>,
 }
 
@@ -241,6 +289,7 @@ impl Entry {
             enabled: true,
             separator: false,
             radio: None,
+            checkbox: false,
             children: Vec::new(),
         }
     }
@@ -275,24 +324,16 @@ fn menu(shown: &Shown) -> Entry {
         ..Entry::item(STATUS, shown.line())
     });
     root.children.push(Entry::separator(SEPARATOR_AT));
-    if shown.guests.is_empty() {
-        root.children.push(Entry {
-            enabled: false,
-            ..Entry::item(NOBODY, "No guests")
-        });
-    }
-    for guest in &shown.guests {
-        let label = format!(
-            "Kick {}{}{}",
-            guest.label(),
-            if guest.owner { " (owner)" } else { "" },
-            if guest.connected { "" } else { " (connecting)" }
-        );
-        root.children.push(Entry {
-            enabled: shown.connected,
-            ..Entry::item(KICK_AT + i32::try_from(guest.number).unwrap_or(0), label)
-        });
-    }
+    // Guest changes stay inside a submenu so GNOME never moves the final
+    // Quit row through its broken menu-item move handler.
+    root.children.push(Entry::item(
+        HOST_CONTROL,
+        if shown.connected {
+            "Stop hosting"
+        } else {
+            "Start hosting"
+        },
+    ));
     root.children.push(Entry::separator(SEPARATOR_AT + 1));
     let mut rates = Entry {
         enabled: shown.connected,
@@ -308,6 +349,47 @@ fn menu(shown: &Shown) -> Entry {
         });
     }
     root.children.push(rates);
+    let mut guests = Entry::item(GUESTS, format!("Guests ({})", shown.guests.len()));
+    if shown.guests.is_empty() {
+        guests.children.push(Entry {
+            enabled: false,
+            ..Entry::item(NOBODY, "No guests")
+        });
+    }
+    for guest in &shown.guests {
+        let label = format!(
+            "Kick {}{}{}",
+            guest.label(),
+            if guest.owner { " (owner)" } else { "" },
+            if guest.connected { "" } else { " (connecting)" }
+        );
+        // Reserve disjoint ranges for each action; never wrap a large ID.
+        let Ok(number) = i32::try_from(guest.number) else {
+            continue;
+        };
+        if number >= GAMEPAD_AT - KICK_AT {
+            continue;
+        }
+        let mut controls = Entry::item(GUEST_AT + number, guest.label());
+        for (base, label, enabled) in [
+            (GAMEPAD_AT, "Gamepad", guest.gamepad),
+            (KEYBOARD_AT, "Keyboard", guest.keyboard),
+            (MOUSE_AT, "Mouse", guest.mouse),
+        ] {
+            controls.children.push(Entry {
+                radio: Some(enabled),
+                checkbox: true,
+                enabled: shown.connected,
+                ..Entry::item(base + number, label)
+            });
+        }
+        controls.children.push(Entry {
+            enabled: shown.connected,
+            ..Entry::item(KICK_AT + number, label)
+        });
+        guests.children.push(controls);
+    }
+    root.children.push(guests);
     root.children.push(Entry::separator(SEPARATOR_AT + 2));
     root.children.push(Entry::item(QUIT, "Quit"));
     root
@@ -423,6 +505,17 @@ impl<'a> In<'a> {
         }
         Some(found)
     }
+
+    fn strings(&mut self) -> Option<Vec<&'a str>> {
+        let len = self.u32()? as usize;
+        let end = self.at.checked_add(len)?;
+        self.bytes.get(self.at..end)?;
+        let mut found = Vec::new();
+        while self.at < end {
+            found.push(self.str()?);
+        }
+        (self.at == end).then_some(found)
+    }
 }
 
 /// The item's properties, each as the panel reads it.
@@ -489,36 +582,50 @@ fn menu_property(out: &mut Out, name: &str) -> bool {
 const MENU_PROPERTIES: [&str; 4] = ["Version", "Status", "TextDirection", "IconThemePath"];
 
 /// One entry's properties, as a dictionary.
-fn entry_properties(out: &mut Out, entry: &Entry) {
+fn entry_properties(out: &mut Out, entry: &Entry, names: &[&str]) {
+    let wants = |name| names.is_empty() || names.contains(&name);
     out.array(8, |out| {
         if entry.separator {
-            out.entry("type", "s", |out| out.str("separator"));
+            if wants("type") {
+                out.entry("type", "s", |out| out.str("separator"));
+            }
             return;
         }
-        if !entry.label.is_empty() {
+        if wants("label") && !entry.label.is_empty() {
             out.entry("label", "s", |out| out.str(&entry.label));
         }
-        if !entry.enabled {
+        if wants("enabled") && !entry.enabled {
             out.entry("enabled", "b", |out| out.bool(false));
         }
         if let Some(selected) = entry.radio {
-            out.entry("toggle-type", "s", |out| out.str("radio"));
-            out.entry("toggle-state", "i", |out| out.i32(i32::from(selected)));
+            if wants("toggle-type") {
+                out.entry("toggle-type", "s", |out| {
+                    out.str(if entry.checkbox { "checkmark" } else { "radio" })
+                });
+            }
+            if wants("toggle-state") {
+                out.entry("toggle-state", "i", |out| out.i32(i32::from(selected)));
+            }
         }
-        if !entry.children.is_empty() {
+        if wants("children-display") && !entry.children.is_empty() {
             out.entry("children-display", "s", |out| out.str("submenu"));
         }
     });
 }
 
 /// One entry and everything under it, as the layout names them.
-fn entry_layout(out: &mut Out, entry: &Entry) {
+fn entry_layout(out: &mut Out, entry: &Entry, depth: i32, names: &[&str]) {
     out.structure(|out| {
         out.i32(entry.id);
-        entry_properties(out, entry);
+        entry_properties(out, entry, names);
         out.array(1, |out| {
-            for child in &entry.children {
-                out.variant("(ia{sv}av)", |out| entry_layout(out, child));
+            if depth != 0 {
+                for child in &entry.children {
+                    let remaining = if depth < 0 { -1 } else { depth - 1 };
+                    out.variant("(ia{sv}av)", |out| {
+                        entry_layout(out, child, remaining, names)
+                    });
+                }
             }
         });
     });
@@ -854,6 +961,36 @@ impl Bus {
         status.str(shown.status());
         self.signal(ITEM_OBJECT, ITEM, "NewStatus", "s", &status.0);
         self.signal(ITEM_OBJECT, ITEM, "NewToolTip", "", &[]);
+        // A stable entry keeps its cached properties in GNOME across layout
+        // refreshes. Publish changed values explicitly, including enabled=true
+        // to restore controls when the host comes back. Structural properties
+        // stay in GetLayout so ordinary updates do not replace GNOME widgets.
+        let tree = menu(shown);
+        let mut entries = Vec::new();
+        tree.each(&mut entries);
+        let mut properties = Out::default();
+        properties.array(8, |out| {
+            for entry in entries.iter().filter(|entry| !entry.separator) {
+                out.structure(|out| {
+                    out.i32(entry.id);
+                    out.array(8, |out| {
+                        out.entry("label", "s", |out| out.str(&entry.label));
+                        out.entry("enabled", "b", |out| out.bool(entry.enabled));
+                        if let Some(selected) = entry.radio {
+                            out.entry("toggle-state", "i", |out| out.i32(i32::from(selected)));
+                        }
+                    });
+                });
+            }
+        });
+        properties.array(8, |_| {});
+        self.signal(
+            MENU_OBJECT,
+            MENU,
+            "ItemsPropertiesUpdated",
+            "a(ia{sv})a(ias)",
+            &properties.0,
+        );
         let mut updated = Out::default();
         updated.u32(revision);
         updated.i32(0);
@@ -982,6 +1119,8 @@ impl Bus {
             ) => self.answer(call, "", &[]),
             (MENU, "GetLayout") => {
                 let parent = args.i32().unwrap_or(0);
+                let depth = args.i32().unwrap_or(-1);
+                let names = args.strings().unwrap_or_default();
                 let tree = menu(shown);
                 let Some(from) = tree.find(parent) else {
                     self.refuse(
@@ -992,11 +1131,12 @@ impl Bus {
                     return;
                 };
                 out.u32(self.revision.load(std::sync::atomic::Ordering::Relaxed));
-                entry_layout(&mut out, from);
+                entry_layout(&mut out, from, depth, &names);
                 self.answer(call, "u(ia{sv}av)", &out.0);
             }
             (MENU, "GetGroupProperties") => {
                 let asked = args.i32s().unwrap_or_default();
+                let names = args.strings().unwrap_or_default();
                 let tree = menu(shown);
                 let mut all = Vec::new();
                 tree.each(&mut all);
@@ -1007,7 +1147,7 @@ impl Bus {
                     {
                         out.structure(|out| {
                             out.i32(entry.id);
-                            entry_properties(out, entry);
+                            entry_properties(out, entry, &names);
                         });
                     }
                 });
@@ -1038,11 +1178,11 @@ impl Bus {
                     self.refuse(call, "org.freedesktop.DBus.Error.InvalidArgs", name);
                 }
             }
-            // **Always worth re-asking**, which costs the panel one round
-            // trip on open and spares this end a second bookkeeping of what
-            // it last handed out.
+            // Opening does not change the menu. Real changes are announced
+            // by LayoutUpdated; asking for another rebuild here can loop in
+            // GNOME when it replaces a submenu while opening it.
             (MENU, "AboutToShow") => {
-                out.bool(true);
+                out.bool(false);
                 self.answer(call, "b", &out.0);
             }
             (MENU, "AboutToShowGroup") => {
@@ -1053,12 +1193,14 @@ impl Bus {
             (MENU, "Event") => {
                 let id = args.i32().unwrap_or(-1);
                 let event = args.str().unwrap_or("");
+                // A Quit callback exits the process. Reply first so the
+                // desktop does not wait on a call whose server has vanished.
+                self.answer(call, "", &[]);
                 if event == "clicked"
-                    && let Some(click) = clicked(id)
+                    && let Some(click) = clicked(id, shown.connected)
                 {
                     on_click(click);
                 }
-                self.answer(call, "", &[]);
             }
             _ => {
                 lowlat_common::log_debug!("tray: {interface}.{member} on {path} is not served");
@@ -1075,6 +1217,97 @@ impl Bus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_bus() -> (Bus, UnixStream) {
+        let (writer, reply) = UnixStream::pair().expect("reply socket");
+        let (reader, _) = UnixStream::pair().expect("unused reader");
+        reply
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .expect("timeout");
+        (
+            Bus {
+                reader: std::sync::Mutex::new(reader),
+                writer: std::sync::Mutex::new(writer),
+                serial: std::sync::atomic::AtomicU32::new(0),
+                revision: std::sync::atomic::AtomicU32::new(1),
+            },
+            reply,
+        )
+    }
+
+    fn menu_call(member: &str, signature: &str, body: &[u8]) -> dbus::Message {
+        let bytes = dbus::message(
+            dbus::METHOD_CALL,
+            0,
+            123,
+            &[
+                (dbus::PATH, "o", MENU_OBJECT),
+                (dbus::INTERFACE, "s", MENU),
+                (dbus::MEMBER, "s", member),
+            ],
+            None,
+            signature,
+            body,
+        );
+        let (mut sending, mut receiving) = UnixStream::pair().expect("call socket");
+        sending.write_all(&bytes).expect("call");
+        dbus::read_message(&mut receiving).expect("parsed call")
+    }
+
+    #[test]
+    fn opening_the_menu_does_not_request_another_rebuild() {
+        let (bus, mut replies) = test_bus();
+        let mut body = Out::default();
+        body.i32(RATES);
+        let call = menu_call("AboutToShow", "i", &body.0);
+        for _ in 0..3 {
+            bus.handle(&call, &Shown::default(), &mut |_| panic!("not a click"));
+            let reply = dbus::read_message(&mut replies).expect("reply");
+            assert_eq!(reply.kind, dbus::METHOD_RETURN);
+            assert_eq!(dbus::le32(&reply.body, 0), 0, "causes a rebuild loop");
+        }
+    }
+
+    #[test]
+    fn quit_is_replied_to_before_the_exit_callback() {
+        let (bus, mut replies) = test_bus();
+        let mut body = Out::default();
+        body.i32(QUIT);
+        body.str("clicked");
+        body.variant("i", |out| out.i32(0));
+        body.u32(0);
+        let call = menu_call("Event", "isvu", &body.0);
+        let mut clicked = false;
+        bus.handle(&call, &Shown::default(), &mut |click| {
+            let reply = dbus::read_message(&mut replies).expect("reply before exit");
+            assert_eq!(reply.kind, dbus::METHOD_RETURN);
+            assert_eq!(reply.fields.reply_serial, Some(call.serial));
+            assert_eq!(click, Click::Quit);
+            clicked = true;
+        });
+        assert!(clicked);
+    }
+
+    #[test]
+    fn a_layout_obeys_the_requested_depth_and_properties() {
+        let (bus, mut replies) = test_bus();
+        let mut body = Out::default();
+        body.i32(RATES);
+        body.i32(0);
+        body.array(4, |out| out.str("label"));
+        let call = menu_call("GetLayout", "iias", &body.0);
+        bus.handle(&call, &shown(), &mut |_| panic!("not a click"));
+        let reply = dbus::read_message(&mut replies).expect("reply");
+        let mut args = In {
+            bytes: &reply.body,
+            at: 0,
+        };
+        assert_eq!(args.u32(), Some(1));
+        let (id, props, children) = read_entry(&mut args);
+        assert_eq!(id, RATES);
+        assert_eq!(props, vec![("label".to_string(), "Bitrate".to_string())]);
+        assert!(children.is_empty(), "depth zero returned children");
+    }
 
     /// A reader for what the writer makes, so a layout can be walked back.
     /// **Self-consistency proves the pair agree with each other and nothing
@@ -1130,6 +1363,7 @@ mod tests {
                     owner: true,
                     name: "someone@example.org".to_string(),
                     connected: true,
+                    ..Guest::default()
                 },
                 Guest {
                     number: 3,
@@ -1137,6 +1371,7 @@ mod tests {
                     ..Guest::default()
                 },
             ],
+            ..Shown::default()
         }
     }
 
@@ -1147,7 +1382,7 @@ mod tests {
     fn the_menu_lists_each_guest_and_marks_the_rate_in_force() {
         let shown = shown();
         let mut out = Out::default();
-        entry_layout(&mut out, &menu(&shown));
+        entry_layout(&mut out, &menu(&shown), -1, &[]);
         let mut args = In {
             bytes: &out.0,
             at: 0,
@@ -1165,12 +1400,12 @@ mod tests {
             vec![
                 STATUS,
                 SEPARATOR_AT,
-                KICK_AT + 1,
-                KICK_AT + 3,
+                HOST_CONTROL,
                 SEPARATOR_AT + 1,
                 RATES,
+                GUESTS,
                 SEPARATOR_AT + 2,
-                QUIT
+                QUIT,
             ]
         );
         let tree = menu(&shown);
@@ -1201,16 +1436,18 @@ mod tests {
         );
 
         // What each entry asks for when clicked.
-        assert_eq!(clicked(KICK_AT + 3), Some(Click::Kick(3)));
-        assert_eq!(clicked(RATE_AT + 50), Some(Click::Bitrate(50)));
-        assert_eq!(clicked(QUIT), Some(Click::Quit));
-        assert_eq!(clicked(STATUS), None);
-        assert_eq!(clicked(RATES), None);
+        assert_eq!(clicked(KICK_AT + 3, true), Some(Click::Kick(3)));
+        assert_eq!(clicked(RATE_AT + 50, true), Some(Click::Bitrate(50)));
+        assert_eq!(clicked(QUIT, true), Some(Click::Quit));
+        assert_eq!(clicked(HOST_CONTROL, false), Some(Click::StartHost));
+        assert_eq!(clicked(HOST_CONTROL, true), Some(Click::StopHost));
+        assert_eq!(clicked(STATUS, true), None);
+        assert_eq!(clicked(RATES, true), None);
         // **Every separator's number is nothing to click**, which is what the
         // ranges not meeting buys; a separator numbered into the rates was a
         // 9000 Mbps request once.
         for separator in [SEPARATOR_AT, SEPARATOR_AT + 1, SEPARATOR_AT + 2] {
-            assert_eq!(clicked(separator), None, "separator {separator}");
+            assert_eq!(clicked(separator, true), None, "separator {separator}");
         }
     }
 
@@ -1219,8 +1456,8 @@ mod tests {
     #[test]
     fn without_a_service_the_menu_offers_nothing_to_act_on() {
         let shown = Shown::default();
-        assert_eq!(shown.status(), "Passive");
-        assert_eq!(shown.line(), "lowlatd is not running");
+        assert_eq!(shown.status(), "Active");
+        assert_eq!(shown.line(), "Hosting is off");
         let tree = menu(&shown);
         assert!(!tree.find(NOBODY).expect("no guests").enabled);
         assert!(!tree.find(RATES).expect("rates").enabled);
@@ -1229,6 +1466,38 @@ mod tests {
             "quitting always works"
         );
         assert!(tree.find(KICK_AT + 1).is_none());
+        assert!(tree.find(HOST_CONTROL).expect("start hosting").enabled);
+        assert_eq!(
+            tree.find(HOST_CONTROL).expect("start hosting").label,
+            "Start hosting"
+        );
+    }
+
+    #[test]
+    fn permanent_controls_do_not_move_when_host_or_guests_change() {
+        let prefix = |state: &Shown| {
+            menu(state)
+                .children
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>()
+        };
+        let stopped = Shown::default();
+        let streaming = shown();
+        let idle = Shown {
+            connected: true,
+            ..Shown::default()
+        };
+        assert_eq!(prefix(&stopped), prefix(&idle));
+        assert_eq!(prefix(&stopped), prefix(&streaming));
+        for state in [&stopped, &idle, &streaming] {
+            let tree = menu(state);
+            let last = tree.children.last().expect("last menu item");
+            assert_eq!(last.id, QUIT);
+            assert_eq!(last.label, "Quit");
+            assert!(last.enabled);
+            assert_eq!(tree.children[2].id, HOST_CONTROL);
+        }
     }
 
     /// The state crosses from what the service publishes to what is shown.
@@ -1265,7 +1534,7 @@ mod tests {
             "Kick Guest#2 (connecting)"
         );
         read.read(&serde_json::json!({}));
-        assert_eq!(read.line(), "Idle, nobody connected");
+        assert_eq!(read.line(), "Hosting is on, nobody connected");
         assert!(read.guests.is_empty());
     }
 

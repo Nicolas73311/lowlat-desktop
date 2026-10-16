@@ -123,3 +123,13 @@ examples/csharp/bin/
 examples/csharp/obj/
 examples/client/client
 examples/client/probe-import
+
+# Release outputs and local account state
+/src/
+/pkg/
+*.pkg.tar.*
+*.tar.gz
+__pycache__/
+*.pyc
+LOCAL-SETUP.md
+*-session.json

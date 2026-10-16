@@ -9,7 +9,7 @@ for as long as lowlatd keeps its signaling connection, which is what the
 daemon does on its own; a machine that has been off for a week logs in again.
 
     lowlat-login                      # print what to put in lowlatd.env
-    sudo lowlat-login --install       # write it there and restart lowlatd
+    sudo lowlat-login --install       # write it there; leave hosting off
     sudo lowlat-login --logout        # revoke the session lowlatd.env carries
 
 Installed as lowlat-login; scripts/kessel-login.py in a checkout.
@@ -23,6 +23,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -124,9 +125,25 @@ def install(token):
             replaced = True
     if not replaced:
         lines.append("KESSEL_SESSION=" + token)
-    with open(ENV_FILE, "w") as handle:
-        handle.write("\n".join(lines) + "\n")
-    subprocess.run(["systemctl", "restart", UNIT], check=True)
+    # Tokens are opaque environment values. Refuse line injection and shell/
+    # systemd quoting syntax instead of risking an extra environment setting.
+    if any(not (char.isascii() and (char.isalnum() or char in "-_.~+/=")) for char in token):
+        raise ValueError("session token contains unsupported characters")
+    folder = os.path.dirname(ENV_FILE)
+    descriptor, temporary = tempfile.mkstemp(prefix=".lowlat-login-", dir=folder)
+    try:
+        with os.fdopen(descriptor, "w") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write("\n".join(lines) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, ENV_FILE)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    # Changing accounts must not silently reopen hosting. The user starts it
+    # from the desktop after login, where visible controls can be checked.
+    subprocess.run(["systemctl", "stop", UNIT], check=True)
 
 
 def installed_token():
@@ -143,19 +160,22 @@ def need_root(what):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--install", action="store_true", help="write the session into %s and restart %s" % (ENV_FILE, UNIT))
-    parser.add_argument("--logout", action="store_true", help="revoke the session %s carries" % ENV_FILE)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--install", action="store_true", help="save the session securely and leave hosting off")
+    mode.add_argument("--logout", action="store_true", help="revoke the session %s carries" % ENV_FILE)
     args = parser.parse_args()
 
     if args.logout:
         need_root("--logout")
+        subprocess.run(["systemctl", "stop", UNIT], check=True)
         token = installed_token()
         if not token:
             sys.exit("kessel-login: %s carries no session" % ENV_FILE)
         status, answer = call("DELETE", "/auth/sessions", token=token)
         if status != 204:
             sys.exit("kessel-login: revoke refused, status=%d %s" % (status, reason(answer)))
-        print("kessel-login: session revoked; %s still carries it, log in again before starting %s" % (ENV_FILE, UNIT))
+        install("")
+        print("kessel-login: session revoked and removed; hosting stopped")
         return
 
     if args.install:
@@ -167,7 +187,7 @@ def main():
     print("kessel-login: logged in as %s, host peer %s" % (name or "?", session.get("host_peer_id", "?")))
     if args.install:
         install(token)
-        print("kessel-login: written to %s, %s restarted" % (ENV_FILE, UNIT))
+        print("kessel-login: written securely to %s; open Lowlat from your desktop to start hosting" % ENV_FILE)
     else:
         print("KESSEL_SESSION=" + token)
 

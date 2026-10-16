@@ -249,7 +249,11 @@ teardown rather than errors.
 
 **Admission is the application's decision.** The SDK registers the attempt and reports it; it
 applies no policy of its own beyond capacity. Authentication, allow lists, and interactive
-approval all live above the seam.
+approval all live above the seam. The daemon honors the relayed `skip_approval`
+permission (and machine ownership); other offers need an explicit local consent
+response before `begin_p2p`. A refusal, cancellation, missing indicator or a
+30-second deadline never starts media or returns host credentials. Consent is
+bound to one request and the active desktop UID, not remembered for a later offer.
 
 ## §8 Outcomes
 

@@ -336,6 +336,15 @@ impl Injector {
         if was.pointer && !permissions.pointer {
             self.release_buttons(out);
         }
+        if was.gamepad && !permissions.gamepad {
+            // Removing the devices releases both expanded and raw HID state.
+            // Dropping subsequent reports alone would leave held buttons down.
+            for pad in &mut self.pads {
+                if let Some(held) = pad.take() {
+                    out.unplug(held.id);
+                }
+            }
+        }
     }
 
     /// Say whether this guest currently has the pointer.
@@ -1331,6 +1340,28 @@ mod tests {
         out.batches.clear();
         inject.release_all(&mut out);
         assert_eq!(out.keys_at(0), vec![BTN_RIGHT]);
+    }
+
+    #[test]
+    fn revoking_gamepad_control_unplugs_held_devices_and_blocks_more_input() {
+        let (mut inject, mut out) = (injector(), Recorder::default());
+        inject.on_control(&control(op::GAMEPAD_BUTTON, 1, 0x1000, 7), &mut out);
+        assert!(inject.pads.iter().any(Option::is_some));
+        inject.set_permissions(
+            Permissions {
+                gamepad: false,
+                ..Permissions::default()
+            },
+            &mut out,
+        );
+        assert_eq!(out.unplugged, vec![7]);
+        assert!(inject.pads.iter().all(Option::is_none));
+        out.batches.clear();
+        inject.on_control(&control(op::GAMEPAD_BUTTON, 1, 0x1000, 7), &mut out);
+        assert!(out.batches.is_empty());
+        inject.set_permissions(Permissions::default(), &mut out);
+        inject.on_control(&control(op::GAMEPAD_BUTTON, 1, 0x1000, 7), &mut out);
+        assert!(inject.pads.iter().any(Option::is_some));
     }
 
     #[test]

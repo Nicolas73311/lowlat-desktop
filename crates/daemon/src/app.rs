@@ -368,7 +368,7 @@ pub(crate) fn on_message(
 /// **Non-zero, and one the peer already has words for.** A peer carries on
 /// through a zero, and a value outside its own enumeration shows as a blank
 /// reason rather than as one.
-const KICKED: i32 = 5;
+pub(crate) const KICKED: i32 = 5;
 
 /// Act on what a tray asked for, saying who asked.
 ///
@@ -382,7 +382,30 @@ pub(crate) fn on_action(
     who: crate::channel::Peer,
     body: &[u8],
 ) {
+    if !crate::channel::may_control(who) {
+        return;
+    }
     let by = format!("tray pid={} uid={}", who.pid, who.uid);
+    if let Some((number, device)) = crate::channel::is_permission(body)
+        && let Some(guest) = seam
+            .guests()
+            .into_iter()
+            .find(|guest| guest.number == number)
+    {
+        let mut permissions = guest.permissions;
+        match device {
+            0 => permissions.gamepad = !permissions.gamepad,
+            1 => permissions.keyboard = !permissions.keyboard,
+            2 => permissions.pointer = !permissions.pointer,
+            _ => return,
+        }
+        if seam.set_permissions(number, permissions) {
+            announce_guests(seam);
+            lowlat_common::log_info!(
+                "lowlatd: guest {number} permissions {permissions:?}, asked by {by}"
+            );
+        }
+    }
     if let Some(guest) = crate::channel::is_kick(body) {
         if seam.kick_guest(guest, KICKED) {
             lowlat_common::log_info!("lowlatd: guest {guest} kicked, asked by {by}");
@@ -460,6 +483,9 @@ pub(crate) fn state(
             serde_json::json!({
                 "id": guest.number,
                 "owner": guest.owner,
+                "gamepad": guest.permissions.gamepad,
+                "keyboard": guest.permissions.keyboard,
+                "mouse": guest.permissions.pointer,
                 "name": peers.get(&guest.attempt).map_or("", |peer| peer.name.as_str()),
                 "connected": established.contains(&guest.attempt),
             })

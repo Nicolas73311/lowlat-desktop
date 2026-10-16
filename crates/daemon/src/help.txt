@@ -1,0 +1,33 @@
+Lowlat Desktop — Linux hosting for Parsec clients
+
+Desktop use:
+  sudo lowlat-login --install  Log in; hosting stays off
+  lowlat-launch               Start hosting and tray controls
+  lowlat-launch --check        Inspect desktop, graphics and VA-API support
+  lowlat-launch --quit         Stop hosting and close the tray
+
+lowlatd [options]             System service (needs capture privileges)
+lowlatd session | tray        Desktop agents, run as the logged-in user
+lowlatd quit                  Stop the running host
+
+  --outputs                   List display IDs without hosting
+  --output cardN:CONNECTOR     Choose a display and its GPU
+  --encoder vaapi|nvenc Override the automatic hardware encoder
+  --vulkan-encode            Prefer Vulkan Video where supported
+  --convert gl|vulkan         Override GPU colour conversion
+  --fps N                     Frame rate ceiling (default: display refresh)
+  --bitrate N                 Bitrate in Mbit/s (default: 10)
+  --max-guests N              Guest capacity (default: 4)
+  --no-hevc                   Restrict clients to H.264
+  --require-tray              Require visible desktop controls
+  --no-host-mute              Keep local audio playing
+  --audio-server ADDRESS      Override active desktop sound server
+  --audio-device NAME         Choose a PulseAudio monitor/source
+  --clipboard off|send|both   Clipboard policy (default: off)
+  --name NAME                 Host name shown to clients
+  --port N                    Base UDP port (default: 9000)
+  --help | --version          Print information without hosting
+
+Settings: /etc/lowlat/lowlatd.env (root only).
+Untrusted guests need local approval; Parsec owner/trust flags are respected.
+See README.md and docs/desktop-release.md for compatibility and installation.

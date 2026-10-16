@@ -1476,6 +1476,13 @@ impl Admission {
         }
     }
 
+    /// Restrict codec negotiation for clients with incompatible HEVC decoding.
+    pub fn set_hevc_enabled(&self, enabled: bool) {
+        if let Some(stream) = self.stream.as_ref() {
+            stream.set_hevc_enabled(enabled);
+        }
+    }
+
     /// Change what sound is set to, while a host runs.
     pub fn set_audio(&self, settings: &crate::stream::SoundSettings) {
         if let Some(stream) = self.stream.as_ref() {
@@ -2773,6 +2780,7 @@ fn drive<M: Media>(
                 // as well as one a guest requests, and the seat is where the
                 // two meet.
                 seat.declare_audio(asked.raw_audio);
+                seat.set_keyframe_announcements(announces);
                 lowlat_common::log_info!(
                     "guest: sound asked for is {}, sent as {}",
                     if asked.raw_audio {

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Lowlat (Parsec Host)
+Comment=Start Linux hosting for Parsec and open its tray controls
+Exec=/usr/bin/lowlat-launch
+Icon=video-display
+Terminal=false
+StartupNotify=false
+Categories=Network;RemoteAccess;
+Keywords=Parsec;remote;desktop;streaming;
+Actions=Quit;
+
+[Desktop Action Quit]
+Name=Quit
+Exec=/usr/bin/lowlat-launch --quit

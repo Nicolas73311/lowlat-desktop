@@ -101,6 +101,14 @@ const UNREAD_MARKER_ADDRESS: SocketAddr =
 
 #[tokio::main]
 async fn main() {
+    if flag_set("--version") {
+        println!("lowlat-desktop {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if flag_set("--help") || flag_set("-h") {
+        println!(include_str!("help.txt"));
+        return;
+    }
     if let Err(error) = run().await {
         lowlat_common::log_error!("lowlatd: {error}");
         std::process::exit(1);
@@ -139,8 +147,10 @@ fn level_of(level: log::Level) -> lowlat_common::log::Level {
 }
 
 mod app;
+mod approval;
 mod channel;
 mod dbus;
+mod desktop;
 mod seat;
 mod sni;
 
@@ -159,6 +169,8 @@ enum Program {
     Session,
     /// The tray, which connects outward, shows the host and acts on it.
     Tray,
+    /// Stop hosting before the launcher closes its tray.
+    Quit,
 }
 
 /// The words that select the session-side roles, in first position and
@@ -178,6 +190,7 @@ fn program_of<'a>(args: impl IntoIterator<Item = &'a str>) -> Program {
     match args.into_iter().next() {
         Some(SESSION_ROLE) => Program::Session,
         Some(TRAY_ROLE) => Program::Tray,
+        Some("quit") => Program::Quit,
         _ => Program::Service,
     }
 }
@@ -193,13 +206,6 @@ fn flag_set(name: &str) -> bool {
     std::env::args().any(|arg| arg == name)
 }
 
-/// Where sound comes from, or nothing when it is switched off.
-///
-/// **A service outside the session has to be told which one**, because the
-/// sound server's socket lives in that session's own runtime directory. Absent,
-/// the environment answers -- which is right when the daemon runs inside the
-/// session and wrong nowhere else, since a machine with no sound server simply
-/// reports that it has none.
 /// Say what a guest's microphone delivered, once a second while it does.
 ///
 /// **A count and a rate rather than every packet.** A hundred lines a second
@@ -245,7 +251,11 @@ fn report_microphone(heard: &lowlat_host::microphone::Receiver) {
 /// answer switching it off would have given.
 fn audio_config() -> lowlat_audio::Config {
     lowlat_audio::Config {
-        server: flag("--audio-server"),
+        server: desktop::audio_server(
+            flag("--audio-server"),
+            std::env::var("PULSE_SERVER").ok(),
+            seat::active_uid(),
+        ),
         wanted: std::sync::Arc::new(lowlat_audio::capture::Wanted::new(
             lowlat_audio::capture::Live {
                 device: flag("--audio-device"),
@@ -347,6 +357,24 @@ fn candex<'a>(
 /// silent, which is a helper that reports nothing rather than a helper that is
 /// absent.
 fn session() -> ! {
+    // Keep the indicator visible if hosting is started through systemctl,
+    // and restore it if it exits unexpectedly. This never starts hosting.
+    let _ = std::thread::Builder::new()
+        .name("lowlat-tray-watch".to_string())
+        .spawn(|| {
+            loop {
+                if std::process::Command::new("/usr/bin/systemctl")
+                    .args(["is-active", "--quiet", "lowlatd.service"])
+                    .status()
+                    .is_ok_and(|status| status.success())
+                {
+                    let _ = std::process::Command::new("/usr/bin/systemctl")
+                        .args(["--user", "start", "lowlat-tray.service"])
+                        .status();
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
     // **What this session can do, announced rather than assumed.** The
     // mechanisms differ per desktop and one of them offers no protocol at all,
     // so a helper says what it found and the service answers the honest way
@@ -488,9 +516,9 @@ fn session() -> ! {
 
 /// The tray: `lowlatd tray`, run inside a session.
 ///
-/// **Never load-bearing.** It attaches, shows what the host is doing, asks
-/// for a kick or a rate, and detaches; the stream neither waits on it nor
-/// notices it go (docs/07-platforms.md section 5). The desktop draws it
+/// It shows what the host is doing and stops hosting before quitting.
+/// A host configured with --require-tray also ends if this indicator is lost.
+/// The desktop draws it
 /// from what it describes over the session bus, so it links no toolkit and
 /// is the same binary as the service for the same reason the helper is: the
 /// two sides speak a private protocol, and one build cannot disagree with
@@ -505,6 +533,23 @@ fn tray() -> ! {
     };
     let shown = std::sync::Arc::new(std::sync::Mutex::new(sni::Shown::default()));
     let writer: Writer = std::sync::Arc::new(std::sync::Mutex::new(None));
+    // The tray process alone proves nothing about a desktop drawing it.
+    // Disconnect its service socket if the panel disappears, so require-tray
+    // stops hosting even while this process waits for the panel to return.
+    {
+        let writer = std::sync::Arc::clone(&writer);
+        std::thread::spawn(move || {
+            loop {
+                if !desktop::tray_host_available()
+                    && let Ok(writer) = writer.lock()
+                    && let Some(stream) = writer.as_ref()
+                {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+    }
     // **The service on its own thread, the bus on this one.** Each is a
     // blocking read, and what one hears the other announces.
     {
@@ -520,7 +565,7 @@ fn tray() -> ! {
             std::process::exit(1);
         }
     }
-    let why = bus.serve(&shown, |click| act(click, &writer));
+    let why = bus.serve(&shown, |click| act(click, &writer, &bus));
     // **The bus going away is the session ending**, and a tray outside a
     // session is nothing.
     lowlat_common::log_info!("tray: the session bus ended, {why}");
@@ -534,11 +579,15 @@ fn tray() -> ! {
 /// shown meanwhile is that there is nothing to show.
 fn follow_service(
     bus: &sni::Bus,
-    shown: &std::sync::Mutex<sni::Shown>,
+    shown: &std::sync::Arc<std::sync::Mutex<sni::Shown>>,
     writer: &std::sync::Mutex<Option<std::os::unix::net::UnixStream>>,
 ) {
     let mut wait = FIRST_RETRY_MS;
     loop {
+        if !desktop::tray_host_available() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
         match channel::connect(channel::Role::Tray, channel::Can::default()) {
             Ok(mut stream) => {
                 lowlat_common::log_info!("tray: connected");
@@ -556,13 +605,18 @@ fn follow_service(
                 // news.** What is there when the tray first looks is shown;
                 // what changes afterwards is what a person is told about.
                 let mut known: Option<Vec<sni::Guest>> = None;
+                let mut prompted = None;
                 let mut body = Vec::new();
                 while channel::read_frame(&mut stream, &mut body).is_ok() {
+                    let shared_shown = std::sync::Arc::clone(shown);
                     if let Some(state) = channel::is_state(&body)
                         && let Ok(mut shown) = shown.lock()
                     {
+                        let before = shown.clone();
                         shown.read(&state);
-                        bus.changed(&shown);
+                        if *shown != before {
+                            bus.changed(&shown);
+                        }
                         if let Some(before) = known.as_deref() {
                             for (who, arrived) in sni::arrivals(before, &shown.guests) {
                                 let what = if arrived { "connected" } else { "disconnected" };
@@ -570,6 +624,14 @@ fn follow_service(
                             }
                         }
                         known = Some(shown.guests.clone());
+                        if let Some(request) = shown.approval.as_ref()
+                            && prompted != Some(request.id)
+                        {
+                            prompted = Some(request.id);
+                            if let Ok(sender) = stream.try_clone() {
+                                prompt_approval(request.clone(), sender, shared_shown);
+                            }
+                        }
                     }
                     if let Some(reason) = channel::is_bye(&body) {
                         lowlat_common::log_info!("tray: sent away, reason={reason}");
@@ -598,12 +660,84 @@ fn follow_service(
 /// **Not waited on.** The answer is the state the service pushes back: a
 /// guest gone from the list, a rate marked; a request that changed nothing
 /// is read off the service's own log, where it says who asked.
-fn act(click: sni::Click, writer: &std::sync::Mutex<Option<std::os::unix::net::UnixStream>>) {
-    let frame = match click {
-        sni::Click::Quit => {
-            lowlat_common::log_info!("tray: quit");
-            std::process::exit(0);
+static TRAY_ACTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn stop_host() -> std::io::Result<()> {
+    match channel::stop_host() {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Err(error),
+        Err(error) => lowlat_common::log_info!("tray: local stop unavailable: {error}"),
+    }
+    let status = std::process::Command::new("/usr/bin/systemctl")
+        .args(["is-active", "--quiet", "lowlatd.service"])
+        .status()?;
+    if matches!(status.code(), Some(3 | 4)) {
+        return Ok(());
+    }
+    if status.success() {
+        let stopped = std::process::Command::new("/usr/bin/pkexec")
+            .args(["/usr/bin/systemctl", "stop", "lowlatd.service"])
+            .status()?;
+        if stopped.success() {
+            return Ok(());
         }
+    }
+    Err(std::io::Error::other(
+        "hosting did not stop; the tray remains open",
+    ))
+}
+
+fn act(
+    click: sni::Click,
+    writer: &std::sync::Mutex<Option<std::os::unix::net::UnixStream>>,
+    bus: &std::sync::Arc<sni::Bus>,
+) {
+    let frame = match click {
+        sni::Click::Quit | sni::Click::StartHost | sni::Click::StopHost => {
+            if TRAY_ACTION.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let bus = std::sync::Arc::clone(bus);
+            // Authorization can take time; never wait on it in the thread
+            // serving the desktop's menu calls.
+            if let Err(error) = std::thread::Builder::new()
+                .name("lowlat-control".to_string())
+                .spawn(move || {
+                    let outcome = if click == sni::Click::StartHost {
+                        std::process::Command::new("/usr/bin/pkexec")
+                            .args(["/usr/bin/systemctl", "start", "lowlatd.service"])
+                            .status()
+                            .and_then(|status| {
+                                if status.success() {
+                                    Ok(())
+                                } else {
+                                    Err(std::io::Error::other("hosting could not start"))
+                                }
+                            })
+                    } else {
+                        stop_host()
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            lowlat_common::log_info!("tray: {click:?} completed");
+                            if click == sni::Click::Quit {
+                                std::process::exit(0);
+                            }
+                        }
+                        Err(error) => {
+                            lowlat_common::log_warn!("tray: {click:?}: {error}");
+                            bus.notify("Lowlat", &error.to_string());
+                        }
+                    }
+                    TRAY_ACTION.store(false, std::sync::atomic::Ordering::Release);
+                })
+            {
+                TRAY_ACTION.store(false, std::sync::atomic::Ordering::Release);
+                lowlat_common::log_warn!("tray: could not run {click:?}: {error}");
+            }
+            return;
+        }
+        sni::Click::Permission(guest, device) => channel::permission(guest, device),
         sni::Click::Kick(guest) => channel::kick(guest),
         sni::Click::Bitrate(mbps) => channel::config(&serde_json::json!({
             "video": [{ "encoderMaxBitrate": mbps }],
@@ -884,6 +1018,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     match program {
         Program::Session => session(),
         Program::Tray => tray(),
+        Program::Quit => return stop_host().map_err(Into::into),
         Program::Service => {}
     }
     // **Before anything else is set up.** It answers the one question that has
@@ -1036,6 +1171,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // negotiated per guest. A peer that cannot decode it has to be refused
     // rather than accommodated, which is the phase 6 refusal path.
     let codec = match flag("--codec").as_deref() {
+        _ if flag_set("--no-hevc") => lowlat_host::stream::Codec::H264,
         Some("hevc" | "h265") => lowlat_host::stream::Codec::H265,
         _ => lowlat_host::stream::Codec::H264,
     };
@@ -1103,9 +1239,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     // **Opened before the first guest and independent of one.** A session-side
     // program connects when its session starts, which is not when somebody
-    // decides to stream, and nothing on the channel is load bearing either way
-    // (docs/07-platforms.md section 5.1).
+    // decides to stream. Desktop hosting can require its indicator before
+    // advertising and stop if the last indicator disappears.
     channel::listen();
+    if flag_set("--require-tray") {
+        let ready = tokio::select! {
+            ready = channel::require_tray() => ready,
+            () = channel::stopping() => return Ok(()),
+        };
+        if let Err(error) = ready {
+            lowlat_common::log_warn!("lowlatd: {error}");
+            return Ok(());
+        }
+    }
     let mut seam = Admission::new(Config {
         microphone: Some(hear),
         pad_sink: None,
@@ -1174,6 +1320,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }),
     });
 
+    seam.set_hevc_enabled(!flag_set("--no-hevc"));
+    if flag_set("--no-hevc") {
+        lowlat_common::log_info!("lowlatd: HEVC disabled; clients are served H.264");
+    }
+
     let params = Connect {
         server,
         session_id: session,
@@ -1218,60 +1369,81 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut established: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut backoff = Backoff::new();
 
-    loop {
-        match Client::connect(&params).await {
-            Ok(client) => {
-                backoff.reset();
-                // **An error inside a session reconnects rather than exits.**
-                // A host that quits on one bad frame from the service takes
-                // every established guest down with it, and the guests are the
-                // thing this process exists to serve. The connection is the
-                // recoverable part; losing it is what the loop already handles.
-                match session_loop(
-                    client,
-                    &mut seam,
-                    &mut peers,
-                    &mut established,
-                    &name,
-                    max_guests,
-                    reject_all,
-                    &settings,
-                )
-                .await
-                {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => lowlat_common::log_info!("lowlatd: signaling closed"),
-                    Err(error) => lowlat_common::log_info!("lowlatd: session failed: {error}"),
+    let serving = async {
+        loop {
+            match Client::connect(&params).await {
+                Ok(client) => {
+                    backoff.reset();
+                    // **An error inside a session reconnects rather than exits.**
+                    // A host that quits on one bad frame from the service takes
+                    // every established guest down with it, and the guests are the
+                    // thing this process exists to serve. The connection is the
+                    // recoverable part; losing it is what the loop already handles.
+                    match session_loop(
+                        client,
+                        &mut seam,
+                        &mut peers,
+                        &mut established,
+                        &name,
+                        max_guests,
+                        reject_all,
+                        &settings,
+                    )
+                    .await
+                    {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => lowlat_common::log_info!("lowlatd: signaling closed"),
+                        Err(error) => lowlat_common::log_info!("lowlatd: session failed: {error}"),
+                    }
+                }
+                Err(error) => lowlat_common::log_info!("lowlatd: connect failed: {error}"),
+            }
+
+            // Attempts that were still negotiating are gone: the peer abandoned
+            // them when the connection carrying their candidates dropped. An
+            // established guest is not touched, because its media path never went
+            // through here.
+            let abandoned: Vec<String> = peers
+                .keys()
+                .filter(|id| !established.contains(*id))
+                .cloned()
+                .collect();
+            for id in abandoned {
+                lowlat_common::log_info!("lowlatd: abandoning in-flight {id}");
+                seam.end_connection(&id);
+                peers.remove(&id);
+            }
+
+            let delay = backoff.next_delay();
+            lowlat_common::log_info!("lowlatd: reconnecting in {:.1}s", delay.as_secs_f64());
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = tokio::signal::ctrl_c() => {
+                    lowlat_common::log_info!("lowlatd: stopping");
+                    return Ok(());
                 }
             }
-            Err(error) => lowlat_common::log_info!("lowlatd: connect failed: {error}"),
         }
+    };
+    let outcome = tokio::select! {
+        outcome = serving => outcome,
+        () = channel::stopping() => {
+            lowlat_common::log_info!("lowlatd: local operator stopped hosting");
+            Ok(())
+        }
+    };
 
-        // Attempts that were still negotiating are gone: the peer abandoned
-        // them when the connection carrying their candidates dropped. An
-        // established guest is not touched, because its media path never went
-        // through here.
-        let abandoned: Vec<String> = peers
-            .keys()
-            .filter(|id| !established.contains(*id))
-            .cloned()
-            .collect();
-        for id in abandoned {
-            lowlat_common::log_info!("lowlatd: abandoning in-flight {id}");
-            seam.end_connection(&id);
-            peers.remove(&id);
-        }
-
-        let delay = backoff.next_delay();
-        lowlat_common::log_info!("lowlatd: reconnecting in {:.1}s", delay.as_secs_f64());
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = tokio::signal::ctrl_c() => {
-                lowlat_common::log_info!("lowlatd: stopping");
-                return Ok(());
-            }
-        }
+    // Let the reliable disconnect message leave each guest's channel before
+    // dropping the admission layer. Its kick path releases the seat and gives
+    // the message 250 ms to arrive; allow an extra pass of the guest loop too.
+    let mut notified = false;
+    for guest in seam.guests() {
+        notified |= seam.kick_guest(guest.number, app::KICKED);
     }
+    if notified {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    outcome
 }
 
 /// One connection's lifetime. Returns true when the operator asked to stop, and
@@ -1328,6 +1500,7 @@ async fn session_loop(
     let mut awake = false;
     // What a tray is shown, and the part of it that is re-read on a change.
     let mut shown = app::Shown::default();
+    let mut pending: Option<approval::Pending> = None;
 
     loop {
         tokio::select! {
@@ -1337,6 +1510,17 @@ async fn session_loop(
                     "offer_relay" => {
                         let offer: OfferRelay = serde_json::from_value(message.payload)?;
                         lowlat_common::log_info!("lowlatd: offer {} from {}", offer.attempt_id, offer.from);
+                        // Repeated offers cannot replace credentials or inherit consent.
+                        if peers.contains_key(&offer.attempt_id) {
+                            lowlat_common::log_info!("lowlatd: duplicate offer ignored: {}", offer.attempt_id);
+                            continue;
+                        }
+                        let trusted = approval::trusted(&offer);
+                        let operator = seat::active_uid();
+                        if reject_all || (!trusted && (pending.is_some() || operator.is_none() || channel::trays() == 0)) {
+                            refuse(&client, &offer.attempt_id, &offer.from)?;
+                            continue;
+                        }
                         peers.insert(
                             offer.attempt_id.clone(),
                             Introduced {
@@ -1345,8 +1529,8 @@ async fn session_loop(
                             },
                         );
 
-                        // Admission is the application's decision, and this
-                        // application's policy is capacity alone.
+                        // Registration buffers candidates but creates no media path.
+                        // Only trusted offers or explicit local consent may begin it.
                         // **Silence is not a refusal.** A declined answer is a
                         // wire event the peer acts on at once; no answer at all
                         // leaves it connecting indefinitely, because nothing in
@@ -1361,11 +1545,11 @@ async fn session_loop(
                                 Transport::Bud
                             };
                             seam.new_attempt(&offer.attempt_id, Peer {
-                                ufrag: offer.data.creds.ice_ufrag,
-                                pwd: offer.data.creds.ice_pwd,
-                                aes256: offer.data.creds.aes256,
+                                ufrag: offer.data.creds.ice_ufrag.clone(),
+                                pwd: offer.data.creds.ice_pwd.clone(),
+                                aes256: offer.data.creds.aes256.clone(),
                                 transport,
-                                fingerprint: offer.data.creds.fingerprint,
+                                fingerprint: offer.data.creds.fingerprint.clone(),
                                 permissions: lowlat_host::inject::Permissions {
                                     keyboard: offer.permissions.keyboard,
                                     pointer: offer.permissions.mouse,
@@ -1392,29 +1576,13 @@ async fn session_loop(
                             peers.remove(&offer.attempt_id);
                             continue;
                         }
-                        // **Zero: no opinion.** This service manages no
-                        // gateway mapping and no port pool, so the configured
-                        // base is the right start and the seam reports where it
-                        // landed.
-                        let host = seam.begin_p2p(&offer.attempt_id, 0)?;
-
-                        let creds = Credentials {
-                            // Empty means the attempt keys from the
-                            // fingerprint, and the answer omits the field a
-                            // peer of that generation cannot read.
-                            aes256: (!host.aes256.is_empty()).then_some(host.aes256),
-                            fingerprint: host.fingerprint,
-                            ice_ufrag: host.ufrag,
-                            ice_pwd: host.pwd,
-                        };
-                        client.send("answer", &Answer {
-                            approved: true,
-                            attempt_id: &offer.attempt_id,
-                            data: AnswerData { base: HostDataBase::default(), creds: &creds },
-                            to: &offer.from,
-                        })?;
-                        lowlat_common::log_info!("lowlatd: answered, guest bound to port {}", host.port);
-
+                        if trusted {
+                            lowlat_common::log_info!("lowlatd: Parsec authorized {} without local approval", offer.attempt_id);
+                            start_approved(&client, seam, peers, &offer.attempt_id, &offer.from)?;
+                        } else if let Some(uid) = operator {
+                            pending = Some(approval::Pending::new(&offer, uid, std::time::Instant::now()));
+                            lowlat_common::log_info!("lowlatd: waiting for local approval: {}", offer.attempt_id);
+                        }
 
                     }
                     "candex_relay" => {
@@ -1451,8 +1619,17 @@ async fn session_loop(
                     }
                     "offer_cancel_relay" => {
                         let cancel: CancelRelay = serde_json::from_value(message.payload)?;
+                        // A stock SDK cancels the signaling offer after its media path
+                        // connects. Only a pending offer is withdrawn; the live path
+                        // has its own disconnect and liveness events.
+                        if !cancel_pending_offer(seam, established, &cancel.attempt_id) {
+                            lowlat_common::log_info!("lowlatd: completed offer {}, media continues", cancel.attempt_id);
+                            continue;
+                        }
+                        if pending.as_ref().is_some_and(|request| request.attempt == cancel.attempt_id) {
+                            pending = None;
+                        }
                         lowlat_common::log_info!("lowlatd: cancelled {}", cancel.attempt_id);
-                        seam.end_connection(&cancel.attempt_id);
                         peers.remove(&cancel.attempt_id);
                         client.send("conn_update", &advertisement(name, capacity, occupancy(seam)))?;
                     }
@@ -1534,8 +1711,41 @@ async fn session_loop(
         // **What a tray asked for, acted on here and attributed.** A tray's
         // frames wait in their own queue for the same reason a session's do:
         // only this loop may touch the guests.
+        let operator = seat::active_uid();
+        if pending.as_ref().is_some_and(|request| {
+            request.expired(std::time::Instant::now(), operator, channel::trays() > 0)
+        }) && let Some(request) = pending.take()
+        {
+            refuse(&client, &request.attempt, &request.to)?;
+            seam.end_connection(&request.attempt);
+            peers.remove(&request.attempt);
+            lowlat_common::log_info!("lowlatd: unanswered approval expired: {}", request.attempt);
+        }
         for (who, asked) in channel::take_acted() {
-            app::on_action(seam, settings, who, &asked);
+            if !channel::may_control(who) {
+                continue;
+            }
+            if let Some((id, allow)) = approval::read_decision(&asked) {
+                if pending.as_ref().is_some_and(|request| {
+                    request.accepts(id, who.uid, operator, std::time::Instant::now())
+                }) && let Some(request) = pending.take()
+                {
+                    if allow {
+                        start_approved(&client, seam, peers, &request.attempt, &request.to)?;
+                    } else {
+                        refuse(&client, &request.attempt, &request.to)?;
+                        seam.end_connection(&request.attempt);
+                        peers.remove(&request.attempt);
+                    }
+                    lowlat_common::log_info!(
+                        "lowlatd: approval allow={allow}, uid={} attempt={}",
+                        who.uid,
+                        request.attempt
+                    );
+                }
+            } else {
+                app::on_action(seam, settings, who, &asked);
+            }
         }
         // **Said on every pass while somebody is looking, and sent on
         // change.** The room and the picture both move without an event this
@@ -1543,7 +1753,11 @@ async fn session_loop(
         // the channel decides whether it differs from what it last sent.
         // Nothing is worked out for nobody.
         if channel::trays() > 0 {
-            channel::state(&app::state(seam, &mut shown, peers, established));
+            let mut state = app::state(seam, &mut shown, peers, established);
+            state["approval"] = pending
+                .as_ref()
+                .map_or(serde_json::Value::Null, approval::Pending::state);
+            channel::state(&state);
         }
 
         // **The display belongs to whichever session is in front of it, and
@@ -1746,6 +1960,7 @@ mod role_tests {
         assert_eq!(program_of(["session"]), Program::Session);
         assert_eq!(program_of(["session", "--verbose"]), Program::Session);
         assert_eq!(program_of(["tray"]), Program::Tray);
+        assert_eq!(program_of(["quit"]), Program::Quit);
         assert_eq!(program_of(["tray", "--verbose"]), Program::Tray);
         assert_eq!(program_of(["--tray"]), Program::Service);
         assert_eq!(program_of(["--verbose", "tray"]), Program::Service);
@@ -1767,7 +1982,46 @@ mod role_tests {
 
 #[cfg(test)]
 mod signaling_tests {
-    use super::signaling_url;
+    use super::{cancel_pending_offer, signaling_url};
+
+    #[test]
+    fn completing_a_signaling_offer_does_not_end_its_live_media_path() {
+        use lowlat_host::admission::{Admission, Config, Peer, Transport};
+        let mut seam = Admission::new(Config {
+            base_port: 0,
+            max_guests: 2,
+            servers: vec![],
+            shared_address_space: false,
+            stream: None,
+            microphone: None,
+            pad_sink: None,
+            exclusive_pointer: false,
+            rumble_probe: false,
+            exclusive_hold_ms: 100.0,
+            cg_level: 1,
+        });
+        let peer = || Peer {
+            ufrag: "abcdefgh".to_string(),
+            pwd: "abcdefghijklmnopqrstuv".to_string(),
+            aes256: None,
+            transport: Transport::Bud,
+            fingerprint: None,
+            permissions: lowlat_host::inject::Permissions::default(),
+            owner: true,
+        };
+        seam.new_attempt("live", peer())
+            .expect("register live attempt");
+        seam.new_attempt("pending", peer())
+            .expect("register pending attempt");
+        seam.begin_p2p("live", 0).expect("start live path");
+        seam.begin_p2p("pending", 0).expect("start pending path");
+        assert_eq!(seam.occupancy(), 2);
+        let established = std::collections::HashSet::from(["live".to_string()]);
+        assert!(!cancel_pending_offer(&mut seam, &established, "live"));
+        assert_eq!(seam.occupancy(), 2, "the live path was removed");
+        assert!(cancel_pending_offer(&mut seam, &established, "pending"));
+        assert_eq!(seam.occupancy(), 1, "the pending attempt was retained");
+    }
 
     /// **An install finishes with the login alone.** The configuration file
     /// ships the server empty and the login fills in the session only, so an
@@ -1779,4 +2033,115 @@ mod signaling_tests {
         assert_eq!(signaling_url("relay.example"), "wss://relay.example");
         assert_eq!(signaling_url("ws://127.0.0.1:8080"), "ws://127.0.0.1:8080");
     }
+}
+
+fn cancel_pending_offer(
+    seam: &mut Admission,
+    established: &std::collections::HashSet<String>,
+    attempt: &str,
+) -> bool {
+    if established.contains(attempt) {
+        return false;
+    }
+    seam.end_connection(attempt);
+    true
+}
+
+// A refusal carries no credentials and never starts connectivity.
+fn refuse(client: &Client, attempt: &str, to: &str) -> Result<(), lowlat_kessel::Error> {
+    let empty = no_credentials();
+    client.send(
+        "answer",
+        &Answer {
+            approved: false,
+            attempt_id: attempt,
+            data: AnswerData {
+                base: HostDataBase::default(),
+                creds: &empty,
+            },
+            to,
+        },
+    )
+}
+
+fn start_approved(
+    client: &Client,
+    seam: &mut Admission,
+    peers: &mut std::collections::HashMap<String, Introduced>,
+    attempt: &str,
+    to: &str,
+) -> Result<(), lowlat_kessel::Error> {
+    let host = match seam.begin_p2p(attempt, 0) {
+        Ok(host) => host,
+        Err(error) => {
+            lowlat_common::log_warn!("lowlatd: cannot admit {attempt}: {error}");
+            refuse(client, attempt, to)?;
+            seam.end_connection(attempt);
+            peers.remove(attempt);
+            return Ok(());
+        }
+    };
+    let creds = Credentials {
+        aes256: (!host.aes256.is_empty()).then_some(host.aes256),
+        fingerprint: host.fingerprint,
+        ice_ufrag: host.ufrag,
+        ice_pwd: host.pwd,
+    };
+    client.send(
+        "answer",
+        &Answer {
+            approved: true,
+            attempt_id: attempt,
+            data: AnswerData {
+                base: HostDataBase::default(),
+                creds: &creds,
+            },
+            to,
+        },
+    )?;
+    lowlat_common::log_info!("lowlatd: approved, guest bound to port {}", host.port);
+    Ok(())
+}
+
+fn prompt_approval(
+    request: sni::Request,
+    mut sender: std::os::unix::net::UnixStream,
+    shown: std::sync::Arc<std::sync::Mutex<sni::Shown>>,
+) {
+    let _ = std::thread::Builder::new().name("lowlat-approval".to_string()).spawn(move || {
+        let text = format!("{} wants to connect to your desktop.\n\nAllow them to see your screen, hear audio, and use their permitted input devices for this connection?\n\nThis request expires after 30 seconds.", request.label);
+        let mut dialog = match std::process::Command::new("/usr/bin/zenity")
+            .args(["--question", "--title=Lowlat — Connection request", "--no-markup",
+                "--default-cancel", "--ok-label=Allow once", "--cancel-label=Reject", "--timeout=30", "--width=480", "--text", &text])
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                lowlat_common::log_warn!("tray: approval dialog unavailable: {error}");
+                let _ = channel::write_frame(&mut sender, &approval::decision(request.id, false));
+                return;
+            }
+        };
+        loop {
+            let current = shown.lock().is_ok_and(|shown| shown.connected && shown.approval.as_ref().is_some_and(|pending| pending.id == request.id));
+            if !current {
+                let _ = dialog.kill();
+                let _ = dialog.wait();
+                return;
+            }
+            match dialog.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = channel::write_frame(&mut sender, &approval::decision(request.id, status.success()));
+                    return;
+                }
+                Err(_) => {
+                    let _ = dialog.kill();
+                    let _ = dialog.wait();
+                    let _ = channel::write_frame(&mut sender, &approval::decision(request.id, false));
+                    return;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            }
+        }
+    });
 }

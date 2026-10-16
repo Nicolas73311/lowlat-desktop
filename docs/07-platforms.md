@@ -582,30 +582,24 @@ the ceiling those carry.
 
 #### Who may connect, and where
 
-**Any local user may connect, and that is a deferral rather than a position.** The cost is
-worth naming rather than discovering: on a machine with more than one person logged in at once,
-any of them can read the guest list, kick a guest and change the stream's settings -- by hand or
-from a script, without being the person the session belongs to. On the machine this is for there
-is one human and the cost is nil, which is why it waits rather than why it is right.
+The socket is reachable by local accounts, but a tray must authenticate with
+kernel peer credentials as root or the active desktop account before receiving
+state. Each control action is checked again because the desktop owner may have
+changed since connection. Helpers report only about their own UID.
 
-**Three things keep it a deferral.** The peer's credentials are read and recorded on every
-connection, so a host action always says who asked for it. Authorisation has one place to
-happen, where a connection announces its role, so a criterion is a comparison rather than new
-plumbing. And the requirement is written here rather than left in somebody's memory: **being
-local is not a criterion**, and the two candidates are the user who owns the session being
-streamed and a group an administrator puts people in.
+Guest permissions come from the authenticated signaling offer. The machine owner
+and peers with `skip_approval` connect directly. Other peers wait for a local
+consent dialog, with no media socket or host credentials before approval. A
+request expires after 30 seconds and is invalidated by cancellation, losing the
+indicator, or changing the active desktop UID. Local consent is tied to that
+request and UID, so a stale response cannot authorize a replacement connection.
+The dialog requires `zenity`; failure refuses the request.
 
-**The helper needs none of this**, which is the difference this section opened with. A helper
-makes statements about its own session and is trusted with exactly that, so its credentials
-already bound what its claims can mean: rule 4 below. Only the acting role -- kicking a guest,
-changing a stream -- wants a criterion beyond being connected.
-
-**None of this is the guest permission model and it must not grow into one.** What a *guest*
-may drive, whether it owns the machine, and whether it needed approval at all are decided by
-signaling and arrive relayed -- never from the peer itself, which is the whole reason they are
-relayed ([04 §3](04-signaling.md)). Approval and ownership are settled there, above this
-program, and nothing on this channel adds to them or argues with them. A local client is a
-different question with a different answer, and the two must not be made to look alike.
+The tray's Guests submenu offers per-session Gamepad, Keyboard, and Mouse
+checkboxes and Kick. Changing a permission updates the host's injector and guest
+roster. Revocation releases held keys/buttons or unplugs virtual controllers.
+These controls last for the connection; saved friend permissions remain managed
+in Parsec and are applied again on the next offer.
 
 **The socket is at a known path**, and the reason is a consequence rather than a preference.
 The session-side programs are started by the session, since nothing below it can start them

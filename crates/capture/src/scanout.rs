@@ -348,7 +348,9 @@ impl Card {
             // costs a walk of the connectors to learn.
             let named = self.connector_on(crtc);
             if let Some(wanted) = wanted
-                && named.as_deref() != Some(wanted)
+                && !named
+                    .as_deref()
+                    .is_some_and(|name| crate::desktop::same_connector(name, wanted))
             {
                 continue;
             }

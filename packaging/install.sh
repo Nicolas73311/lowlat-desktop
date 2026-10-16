@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install lowlatd where no package does: the layout the Debian package makes,
-# put in place by hand, and the same units enabled. Build it first, as yourself:
+# put in place by hand, with hosting started manually. Build it first, as yourself:
 #
 #     cargo build --release -p lowlatd
 #     sudo packaging/install.sh                # then: sudo lowlat-login --install
@@ -13,7 +13,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(dirname "$here")
 dest=${DESTDIR:-}
-binary="$top/target/release/lowlatd"
+binary=${LOWLAT_BINARY:-"$top/target/release/lowlatd"}
 env_file=/etc/lowlat/lowlatd.env
 
 # Every file but the configuration: where it goes, its mode, where it comes
@@ -23,13 +23,22 @@ files() {
     cat <<EOF
 /usr/bin/lowlatd 755 $binary
 /usr/bin/lowlat-login 755 $top/scripts/kessel-login.py
+/usr/bin/lowlat-launch 755 $top/scripts/lowlat-launch
+/usr/share/applications/lowlat.desktop 644 $here/lowlat.desktop
 /usr/lib/systemd/system/lowlatd.service 644 $here/lowlatd.service
 /usr/lib/systemd/user/lowlat-session.service 644 $here/lowlat-session.service
 /usr/lib/systemd/user/lowlat-tray.service 644 $here/lowlat-tray.service
 /usr/lib/udev/rules.d/70-lowlat-pads.rules 644 $here/70-lowlat-pads.rules
 /usr/share/doc/lowlat/sddm-10-wayland.conf.example 644 $here/sddm-10-wayland.conf.example
 /usr/share/doc/lowlat/README.md 644 $top/README.md
+/usr/share/doc/lowlat/RELEASE-NOTES.md 644 $top/RELEASE-NOTES.md
+/usr/share/doc/lowlat/NOTICE.md 644 $top/NOTICE.md
+/usr/share/licenses/lowlat-desktop/LICENSE 644 $top/LICENSE
+/usr/share/licenses/lowlat-desktop/NOTICE.md 644 $top/NOTICE.md
 EOF
+    for document in "$top"/docs/*.md; do
+        echo "/usr/share/doc/lowlat/docs/$(basename "$document") 644 $document"
+    done
 }
 
 install_all() {
@@ -37,7 +46,14 @@ install_all() {
         echo "install: $binary is missing; build it first: cargo build --release -p lowlatd" >&2
         exit 1
     fi
-    command -v python3 >/dev/null 2>&1 || echo "install: python3 is missing, and lowlat-login needs it" >&2
+    if [ -z "$dest" ]; then
+        for tool in python3 zenity pkexec busctl systemctl; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+                echo "install: required tool missing: $tool; see README.md" >&2
+                exit 1
+            fi
+        done
+    fi
     files | while read -r to mode from; do
         install -D -m "$mode" "$from" "$dest$to"
     done
@@ -47,13 +63,13 @@ install_all() {
     fi
     [ -z "$dest" ] || return 0
     systemctl daemon-reload
-    systemctl enable lowlatd.service
-    # Until it is logged in the service says so and exits, which is not a
-    # failure; a restart picks up a new binary over an old install.
-    systemctl restart lowlatd.service
-    # For every user, the way a distribution enables its own: a login starts the
-    # helper and the tray, and a session already open picks them up at its next.
-    systemctl --global enable lowlat-session.service lowlat-tray.service
+    # Installing must not start a remote host or open its tray. The desktop
+    # launcher starts them explicitly; the session helper remains available
+    # for display layout and idle inhibition when hosting is requested.
+    systemctl disable --now lowlatd.service
+    systemctl --global disable lowlat-tray.service
+    systemctl --global enable lowlat-session.service
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true
     udevadm control --reload-rules 2>/dev/null || true
     echo "lowlat: installed; log the host in with: sudo lowlat-login --install"
 }

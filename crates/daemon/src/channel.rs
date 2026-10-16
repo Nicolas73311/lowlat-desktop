@@ -51,6 +51,93 @@ const HELLO_MS: u64 = 5_000;
 /// connections in a loop costs a thread each.
 const CONNECTIONS: usize = 8;
 
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static REQUIRE_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Wait for a local Quit even while signaling is connecting or backing off.
+/// Once the tray requirement is armed, losing it ends hosting after a short
+/// interval that permits the user service to restart a crashed tray.
+pub(crate) async fn stopping() {
+    let mut missing = None;
+    loop {
+        if STOP_REQUESTED.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        if REQUIRE_TRAY.load(std::sync::atomic::Ordering::Acquire) && trays() == 0 {
+            let since = missing.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= std::time::Duration::from_secs(3) {
+                lowlat_common::log_warn!("channel: tray disappeared; stopping hosting");
+                return;
+            }
+        } else {
+            missing = None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Advertising waits for the local indicator, rather than opening a remote
+/// host while there is no UI showing that it is running.
+pub(crate) async fn require_tray() -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while trays() == 0 {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no tray connected; hosting stays off",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    REQUIRE_TRAY.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+fn may_stop(peer: Peer, active_uid: Option<u32>, service_uid: u32) -> bool {
+    peer.uid == 0 || active_uid.unwrap_or(service_uid) == peer.uid
+}
+
+/// Recheck at each action, since the desktop owner may change after hello.
+pub(crate) fn may_control(peer: Peer) -> bool {
+    // SAFETY: reading this process's own identity.
+    may_stop(peer, crate::seat::active_uid(), unsafe { libc::getuid() })
+}
+
+/// The kernel-authenticated local operator may stop the already privileged
+/// service without another password prompt. Wait for its socket to close,
+/// so a successful return means hosting has actually ended.
+pub(crate) fn stop_host() -> std::io::Result<()> {
+    let mut stream = connect(Role::Tray, Can::default())?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    write_frame(&mut stream, br#"{"shutdown":true}"#)?;
+    let mut body = Vec::new();
+    loop {
+        read_frame(&mut stream, &mut body)?;
+        let message = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        match message
+            .as_ref()
+            .and_then(|m| m.get("shutdown"))
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("accepted") => break,
+            Some("denied") => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "this session cannot stop hosting",
+                ));
+            }
+            _ => {}
+        }
+    }
+    loop {
+        match read_frame(&mut stream, &mut body) {
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
+    }
+}
+
 /// What a connection says it is.
 ///
 /// **Two roles on one channel, not two channels.** They differ in what they
@@ -306,7 +393,17 @@ fn detach(peer: Peer) {
 
 /// How many trays are connected, so the state is not worked out for nobody.
 pub(crate) fn trays() -> usize {
-    TRAYS.lock().map_or(0, |live| live.len())
+    TRAYS.lock().map_or(0, |live| {
+        live.iter()
+            .filter(|held| {
+                may_control(Peer {
+                    uid: held.uid,
+                    pid: held.pid,
+                    gid: 0,
+                })
+            })
+            .count()
+    })
 }
 
 /// Tell every tray what the host is doing, if it differs from the last time.
@@ -374,6 +471,20 @@ pub(crate) fn is_kick(body: &[u8]) -> Option<u32> {
         .and_then(|guest| u32::try_from(guest).ok())
 }
 
+pub(crate) fn permission(guest: u32, device: u8) -> Vec<u8> {
+    serde_json::json!({ "permission": { "guest": guest, "device": device } })
+        .to_string()
+        .into_bytes()
+}
+
+pub(crate) fn is_permission(body: &[u8]) -> Option<(u32, u8)> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let permission = value.get("permission")?;
+    let guest = u32::try_from(permission.get("guest")?.as_u64()?).ok()?;
+    let device = u8::try_from(permission.get("device")?.as_u64()?).ok()?;
+    (device < 3).then_some((guest, device))
+}
+
 /// A tray's request to change the stream, in the shape a guest's own
 /// request has, so the two are answered by one rule.
 pub(crate) fn config(config: &serde_json::Value) -> Vec<u8> {
@@ -428,6 +539,13 @@ fn serve(mut stream: UnixStream) {
     let Some(greeting) = greet(&mut stream) else {
         return;
     };
+    if greeting.role == Role::Tray && !may_control(greeting.peer) {
+        lowlat_common::log_warn!(
+            "channel: unauthorized tray refused, uid={}",
+            greeting.peer.uid
+        );
+        return;
+    }
     lowlat_common::log_info!(
         "channel: {} connected, pid={} uid={} gid={} can={:?}",
         greeting.role.name(),
@@ -442,6 +560,33 @@ fn serve(mut stream: UnixStream) {
     }
     let mut body = Vec::new();
     while read_frame(&mut stream, &mut body).is_ok() {
+        if greeting.role == Role::Tray
+            && serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .is_some_and(|message| {
+                    message.get("shutdown") == Some(&serde_json::Value::Bool(true))
+                })
+        {
+            // SAFETY: reading the identity of this service's own process.
+            let permitted = may_stop(greeting.peer, crate::seat::active_uid(), unsafe {
+                libc::getuid()
+            });
+            let answer: &[u8] = if permitted {
+                br#"{"shutdown":"accepted"}"#
+            } else {
+                br#"{"shutdown":"denied"}"#
+            };
+            let _ = write_frame(&mut stream, answer);
+            if permitted {
+                lowlat_common::log_info!(
+                    "channel: shutdown requested, uid={} pid={}",
+                    greeting.peer.uid,
+                    greeting.peer.pid
+                );
+                STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Release);
+            }
+            continue;
+        }
         lowlat_common::log_debug!(
             "channel: {} said {} bytes",
             greeting.role.name(),
@@ -453,7 +598,8 @@ fn serve(mut stream: UnixStream) {
         // (docs/07-platforms.md section 5.1).
         match greeting.role {
             Role::Helper => say(greeting.peer.uid, &body),
-            Role::Tray => act(greeting.peer, &body),
+            Role::Tray if may_control(greeting.peer) => act(greeting.peer, &body),
+            Role::Tray => break,
         }
     }
     match greeting.role {
@@ -946,6 +1092,19 @@ pub(crate) fn write_frame(stream: &mut UnixStream, body: &[u8]) -> std::io::Resu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_root_or_the_active_operator_may_stop_the_host() {
+        let peer = |uid| super::Peer {
+            pid: 1,
+            uid,
+            gid: uid,
+        };
+        assert!(super::may_stop(peer(0), Some(1000), 0));
+        assert!(super::may_stop(peer(1000), Some(1000), 0));
+        assert!(!super::may_stop(peer(1001), Some(1000), 0));
+        assert!(!super::may_stop(peer(1000), None, 0));
+        assert!(super::may_stop(peer(1000), None, 1000));
+    }
     use super::*;
 
     fn pair() -> (UnixStream, UnixStream) {
@@ -1385,8 +1544,9 @@ mod tests {
         let _ = STATE.lock().map(|mut kept| *kept = None);
         let peer = Peer {
             pid: 6001,
-            uid: 1003,
-            gid: 1003,
+            // This test represents an authorized desktop indicator.
+            uid: 0,
+            gid: 0,
         };
         let mut body = Vec::new();
 

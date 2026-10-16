@@ -1,0 +1,24 @@
+post_install() {
+    systemctl daemon-reload
+    systemctl --global enable lowlat-session.service
+    udevadm control --reload-rules
+    echo 'Lowlat installed; hosting is off. Run sudo lowlat-login --install, then open Lowlat from your desktop.'
+    echo 'Hyprland needs a running tray host (for example Waybar with its tray module enabled).'
+}
+
+post_upgrade() {
+    systemctl disable --now lowlatd.service
+    systemctl --global disable lowlat-tray.service
+    post_install
+    echo 'Hosting was stopped for the upgrade. Open Lowlat again when ready.'
+}
+
+pre_remove() {
+    systemctl disable --now lowlatd.service
+    systemctl --global disable lowlat-session.service lowlat-tray.service
+}
+
+post_remove() {
+    systemctl daemon-reload
+    udevadm control --reload-rules
+}

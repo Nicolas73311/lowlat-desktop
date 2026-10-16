@@ -193,6 +193,25 @@ fn rotation_of(transform: Option<u32>) -> Rotation {
     }
 }
 
+/// Match DRM connector names to the compositor's spelling.
+pub(crate) fn same_connector(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    // Mutter names HDMI Type A outputs HDMI-1; DRM names them HDMI-A-1.
+    // Restrict the alias to a numeric port, keeping Type B and other names distinct.
+    fn hdmi_port(name: &str) -> Option<&str> {
+        let port = name
+            .strip_prefix("HDMI-A-")
+            .or_else(|| name.strip_prefix("HDMI-"))?;
+        (!port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())).then_some(port)
+    }
+    match (hdmi_port(left), hdmi_port(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
 /// Reduce a layout to one output's placement within it.
 ///
 /// **The desktop is the bounding box of every output**, which is the extent
@@ -213,10 +232,17 @@ pub fn place(outputs: &[Output], connector: &str) -> Option<Placement> {
             ))
         })
         .collect();
-    let (_, ours_x, ours_y, width, height) = *rects.iter().find(|(name, ..)| *name == connector)?;
+    let &(name, ours_x, ours_y, width, height) = rects
+        .iter()
+        .find(|(name, ..)| *name == connector)
+        .or_else(|| {
+            rects
+                .iter()
+                .find(|(name, ..)| same_connector(name, connector))
+        })?;
     let rotation = outputs
         .iter()
-        .find(|output| output.name.as_deref() == Some(connector))
+        .find(|output| output.name.as_deref() == Some(name))
         .map_or(Rotation::None, |output| rotation_of(output.transform));
 
     let mut left = i64::MAX;
@@ -685,6 +711,27 @@ mod tests {
             width: Some(width),
             height: Some(height),
             transform: None,
+        }
+    }
+
+    #[test]
+    fn gnome_hdmi_name_maps_to_the_scaled_output_in_a_two_monitor_desktop() {
+        let mut primary = output("HDMI-1", 0, 0, 2560, 1440);
+        primary.transform = Some(1);
+        let layout = [primary, output("DP-1", 2560, 134, 1920, 1080)];
+        let ours = place(&layout, "HDMI-A-1").expect("GNOME's HDMI output matches DRM");
+        assert_eq!((ours.x, ours.y), (0, 0));
+        assert_eq!((ours.width, ours.height), (2560, 1440));
+        assert_eq!((ours.desktop_width, ours.desktop_height), (4480, 1440));
+        assert_eq!(ours.rotation, Rotation::Deg90);
+    }
+
+    #[test]
+    fn hdmi_aliases_do_not_select_another_port_or_connector_type() {
+        assert!(same_connector("HDMI-1", "HDMI-A-1"));
+        assert!(same_connector("HDMI-A-1", "HDMI-1"));
+        for other in ["HDMI-A-2", "HDMI-B-1", "DP-1", "HDMI-A-", "HDMI-A-x"] {
+            assert!(!same_connector("HDMI-1", other), "{other}");
         }
     }
 

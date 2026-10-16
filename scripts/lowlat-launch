@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Start desktop hosting, or inspect this computer with --check."""
+import argparse
+import ctypes.util
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+WATCHER = ['busctl', '--user', '--timeout=1s', 'get-property',
+           'org.kde.StatusNotifierWatcher', '/StatusNotifierWatcher',
+           'org.kde.StatusNotifierWatcher', 'IsStatusNotifierHostRegistered']
+
+
+def run(args, **kwargs):
+    return subprocess.run(args, timeout=15, **kwargs)
+
+
+def tray_available():
+    try:
+        result = run(WATCHER, capture_output=True, text=True)
+        return result.returncode == 0 and result.stdout.strip() == 'b true'
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return '?'
+
+
+def inspect_graphics(root=Path('/sys/class/drm')):
+    """Discover cards and outputs from sysfs, independent of card numbering."""
+    cards = []
+    for card in sorted(root.glob('card[0-9]*')):
+        if not card.name[4:].isdigit():
+            continue
+        driver = card / 'device/driver'
+        render = sorted((card / 'device/drm').glob('renderD*'))
+        outputs = [(p.name[len(card.name)+1:], read(p / 'status'))
+                   for p in sorted(root.glob(card.name + '-*')) if (p / 'status').exists()]
+        cards.append(dict(card=card.name, vendor=read(card / 'device/vendor'),
+                          device=read(card / 'device/device'),
+                          driver=driver.resolve().name if driver.exists() else '?',
+                          render=[str(Path('/dev/dri') / p.name) for p in render], outputs=outputs))
+    return cards
+
+
+def check():
+    print('Lowlat Desktop diagnostics (no credentials are read)')
+    print('Desktop:', os.environ.get('XDG_CURRENT_DESKTOP', '?'),
+          '| Session:', os.environ.get('XDG_SESSION_TYPE', '?'))
+    visible = tray_available()
+    print('Tray host:', 'available' if visible else 'MISSING: enable Waybar tray or AppIndicator support')
+    required = ['systemctl', 'busctl', 'pkexec', 'zenity', 'lowlatd']
+    missing = [name for name in required if not shutil.which(name)]
+    print('Tools:', 'available' if not missing else 'MISSING: ' + ', '.join(missing))
+    for name in ['pulse', 'va', 'EGL', 'vulkan']:
+        print('Library %s: %s' % (name, ctypes.util.find_library(name) or 'MISSING'))
+    cards = inspect_graphics()
+    for card in cards:
+        print('\n%s: vendor=%s device=%s driver=%s' %
+              (card['card'], card['vendor'], card['device'], card['driver']))
+        for connector, status in card['outputs']:
+            print('  --output %s:%s (%s)' % (card['card'], connector, status))
+        for node in card['render']:
+            print('  Render node:', node)
+            if not shutil.which('vainfo'):
+                print('  Install libva-utils for an H.264 encoding check.')
+                continue
+            try:
+                result = run(['vainfo', '--display', 'drm', '--device', node], capture_output=True, text=True)
+                lines = (result.stdout + result.stderr).splitlines()
+                for line in lines:
+                    if 'Driver version' in line or ('H264' in line and 'EncSlice' in line):
+                        print('  ' + line.strip())
+                if not any('H264' in line and 'EncSlice' in line for line in lines):
+                    print('  No VA-API H.264 encoding profile reported; check the driver and permissions. NVENC uses a separate interface.')
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print('  VA-API check failed:', error)
+    if not cards:
+        print('No DRM graphics cards found.')
+    print('\nH.264 support is necessary; this check does not validate capture or end-to-end streaming.')
+    print('MX110 has no NVENC. On Intel + MX110 laptops, select an Intel-driven display; see docs/desktop-release.md.')
+    return 0 if visible and not missing and cards else 1
+
+
+def start():
+    if os.geteuid() == 0:
+        raise RuntimeError('Run lowlat-launch as your desktop user, without sudo.')
+    if not os.environ.get('WAYLAND_DISPLAY') and not os.environ.get('DISPLAY'):
+        raise RuntimeError('Start Lowlat from a graphical desktop session.')
+    for name in ['systemctl', 'busctl', 'pkexec', 'zenity', 'lowlatd']:
+        if not shutil.which(name):
+            raise RuntimeError('Required tool missing: ' + name)
+    if not tray_available():
+        raise RuntimeError('No tray host is available. Enable the tray module in Waybar, or your desktop’s AppIndicator support, then open Lowlat again.')
+    names = ['WAYLAND_DISPLAY', 'DISPLAY', 'XDG_CURRENT_DESKTOP', 'XDG_SESSION_TYPE', 'XDG_RUNTIME_DIR']
+    names = [name for name in names if name in os.environ]
+    run(['systemctl', '--user', 'import-environment', *names], check=True)
+    run(['systemctl', '--user', 'daemon-reload'], check=True)
+    run(['systemctl', '--user', 'start', 'lowlat-session.service', 'lowlat-tray.service'], check=True)
+    active = run(['systemctl', 'is-active', '--quiet', 'lowlatd.service']).returncode == 0
+    if not active:
+        # Authorization dialog may remain open as long as the user needs.
+        subprocess.run(['pkexec', '/usr/bin/systemctl', 'start', 'lowlatd.service'], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument('--check', action='store_true', help='inspect this desktop and GPUs without starting hosting')
+    options.add_argument('--quit', '--stop', action='store_true', help='stop hosting and close its tray')
+    args = parser.parse_args()
+    if args.check:
+        return check()
+    try:
+        if args.quit:
+            run(['lowlatd', 'quit'], check=True)
+            run(['systemctl', '--user', 'stop', 'lowlat-tray.service'], check=True)
+        else:
+            start()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        message = str(error)
+        print('lowlat-launch: ' + message, file=sys.stderr)
+        if shutil.which('zenity') and (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+            subprocess.run(['zenity', '--error', '--no-markup', '--title=Lowlat Desktop', '--text=' + message])
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
