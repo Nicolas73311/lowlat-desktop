@@ -5,13 +5,14 @@ adds local connection approval, live guest permissions and visible tray controls
 to [nomi-san/lowlat](https://github.com/nomi-san/lowlat).
 
 **Version 0.1.0 is a preview release.** The desktop changes have been exercised
-on Arch/GNOME. Arch/Hyprland and Intel hybrid laptops are release targets;
-the friend's laptop has not been tested. This is an independent project,
+on Arch/GNOME. Arch/Hyprland and Intel hybrid laptops are release targets
+that have not been tested yet. This is an independent project,
 not an official Parsec host. See [NOTICE.md](NOTICE.md) for provenance.
 
 ## Install on Arch
 
-If you received the native Arch package, install it on an up-to-date x86_64
+Download the native Arch package from the
+[latest release](https://github.com/chopin014/lowlat-desktop/releases/latest) and install it on an up-to-date x86_64
 Arch system:
 
 ```sh
