@@ -2092,7 +2092,9 @@ impl Converter {
         // contents legible.
         let acquire = vk::ImageMemoryBarrier::default()
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .old_layout(vk::ImageLayout::UNDEFINED)
+            // GENERAL, not UNDEFINED: the external image's DCC metadata must
+            // not be reset when it is acquired from the display.
+            .old_layout(vk::ImageLayout::GENERAL)
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .src_queue_family_index(if source.foreign {
                 vk::QUEUE_FAMILY_FOREIGN_EXT

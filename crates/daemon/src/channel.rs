@@ -503,6 +503,35 @@ pub(crate) fn is_config(body: &[u8]) -> Option<Vec<u8>> {
     Some(config.to_string().into_bytes())
 }
 
+/// What a tray asked of the invitation link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareAsk {
+    /// Turn the invitation on, inventing a secret if there is none.
+    Enable,
+    /// Turn it off, keeping the secret for the next time it is turned on.
+    Disable,
+    /// Replace the secret, invalidating every link handed out.
+    Rotate,
+}
+
+/// A tray's request about the invitation link: `{"share":true}`,
+/// `{"share":false}`, or `{"share":"rotate"}`.
+///
+/// **Three shapes and no more.** A string other than `rotate` and any other
+/// JSON type are not this action, so a frame that merely mentions a share does
+/// not become one.
+pub(crate) fn is_share(body: &[u8]) -> Option<ShareAsk> {
+    match serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("share")?
+    {
+        serde_json::Value::Bool(true) => Some(ShareAsk::Enable),
+        serde_json::Value::Bool(false) => Some(ShareAsk::Disable),
+        serde_json::Value::String(ask) if ask == "rotate" => Some(ShareAsk::Rotate),
+        _ => None,
+    }
+}
+
 /// The state a frame carries, as the service described it.
 pub(crate) fn is_state(body: &[u8]) -> Option<serde_json::Value> {
     serde_json::from_slice::<serde_json::Value>(body)
@@ -1645,5 +1674,25 @@ mod tests {
         let (mut a, mut b) = pair();
         write_frame(&mut a, b"{not json").expect("written");
         assert!(greet(&mut b).is_none());
+    }
+
+    /// The three shapes a tray uses for the invitation, and the things that
+    /// must not be read as one.
+    #[test]
+    fn only_the_three_share_shapes_are_read() {
+        assert_eq!(is_share(br#"{"share":true}"#), Some(ShareAsk::Enable));
+        assert_eq!(is_share(br#"{"share":false}"#), Some(ShareAsk::Disable));
+        assert_eq!(is_share(br#"{"share":"rotate"}"#), Some(ShareAsk::Rotate));
+        for body in [
+            br#"{"share":"on"}"#.as_slice(),
+            br#"{"share":1}"#,
+            br#"{"share":null}"#,
+            br#"{"share":{}}"#,
+            br#"{"kick":3}"#,
+            b"{}",
+            b"not json",
+        ] {
+            assert_eq!(is_share(body), None, "read {body:?} as a share");
+        }
     }
 }

@@ -452,6 +452,7 @@ pub(crate) fn state(
     shown: &mut Shown,
     peers: &std::collections::HashMap<String, crate::Introduced>,
     established: &std::collections::HashSet<String>,
+    share: &crate::share::Share,
 ) -> serde_json::Value {
     let captured = seam.captured();
     if captured != shown.captured {
@@ -476,6 +477,11 @@ pub(crate) fn state(
     // **Seated is not connected.** A guest has a number from the answer
     // onward, before its media path exists, and a tray telling somebody that
     // a guest arrived should mean the guest is there.
+    //
+    // **Latency belongs to this body and not to `Shown`.** The tray compares
+    // `Shown` and rebuilds its dbusmenu whenever it differs, and these figures
+    // move on every pass -- putting them there would rebuild the menu about
+    // twenty times a second for numbers the menu never shows.
     let guests: Vec<serde_json::Value> = seam
         .guests()
         .iter()
@@ -488,6 +494,14 @@ pub(crate) fn state(
                 "mouse": guest.permissions.pointer,
                 "name": peers.get(&guest.attempt).map_or("", |peer| peer.name.as_str()),
                 "connected": established.contains(&guest.attempt),
+                "latency": {
+                    "encode": round2(guest.metrics.video.encode_ms),
+                    "decode": round2(guest.metrics.video.decode_ms),
+                    "network": round2(guest.metrics.network_ms),
+                    "bitrate": round2(guest.metrics.video.bitrate_mbps),
+                    "packets": guest.metrics.video.packets_sent,
+                    "cg": guest.metrics.cg_events,
+                },
             })
         })
         .collect();
@@ -499,6 +513,7 @@ pub(crate) fn state(
         "bitrate": bitrate_mbps,
         "codec": codec,
         "guests": guests,
+        "share": share.json(),
     })
 }
 
@@ -665,6 +680,14 @@ fn block(
 /// this is what keeps that from being load bearing.
 fn number(value: f32) -> f32 {
     if value.is_finite() { value } else { 0.0 }
+}
+
+/// A figure rounded to the two decimals a panel prints.
+///
+/// **Through `number` first**, so a value that is not finite becomes a zero
+/// here rather than a NaN that `round` would carry on and serialise as a null.
+fn round2(value: f32) -> f32 {
+    (number(value) * 100.0).round() / 100.0
 }
 
 /// A stream that never ran, which is every field zero including the round trip.

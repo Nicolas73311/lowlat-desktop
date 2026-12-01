@@ -932,7 +932,9 @@ impl Device {
         let acquire = vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-            .old_layout(vk::ImageLayout::UNDEFINED)
+            // GENERAL, not UNDEFINED: UNDEFINED lets the driver discard the
+            // contents, which for a DCC-compressed scanout reads back black.
+            .old_layout(vk::ImageLayout::GENERAL)
             .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
             .dst_queue_family_index(self.queue_family)

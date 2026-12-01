@@ -152,6 +152,7 @@ mod channel;
 mod dbus;
 mod desktop;
 mod seat;
+mod share;
 mod sni;
 
 /// Which of the two programs an invocation is.
@@ -301,7 +302,7 @@ fn occupancy(seam: &Admission) -> u32 {
     u32::try_from(seam.occupancy()).unwrap_or(u32::MAX)
 }
 
-fn advertisement(name: &str, capacity: u32, players: u32) -> ConnUpdate {
+fn advertisement(name: &str, capacity: u32, players: u32, secret: &str) -> ConnUpdate {
     ConnUpdate {
         loader_v: 0,
         service_v: 0,
@@ -315,12 +316,38 @@ fn advertisement(name: &str, capacity: u32, players: u32) -> ConnUpdate {
         name: name.to_string(),
         desc: String::new(),
         game_id: String::new(),
-        secret: String::new(),
+        secret: secret.to_string(),
         max_players: capacity,
         players,
         is_public: false,
         guests: Vec::new(),
     }
+}
+
+/// Announce the host, and the invitation if one is offered.
+///
+/// **Said out loud, because a secret is a door.** A host that turns into an
+/// invite-only one changes who can reach it, and the link is the one thing an
+/// operator has to be able to read back; logging both makes a rotation visible
+/// in the service journal rather than only on the listing.
+fn advertise(
+    client: &Client,
+    name: &str,
+    capacity: u32,
+    seam: &Admission,
+    share: &share::Share,
+) -> Result<(), lowlat_kessel::Error> {
+    let secret = share.advertised();
+    let link = if secret.is_empty() {
+        String::new()
+    } else {
+        share::Share::link(&share.peer, secret)
+    };
+    lowlat_common::log_info!("lowlatd: advertised secret={secret} link={link}");
+    client.send(
+        "conn_update",
+        &advertisement(name, capacity, occupancy(seam), secret),
+    )
 }
 
 /// One outbound candidate, or a readiness marker.
@@ -720,6 +747,22 @@ fn act(
                     match outcome {
                         Ok(()) => {
                             lowlat_common::log_info!("tray: {click:?} completed");
+                            // Desktop audio follows hosting whichever control
+                            // stopped or started it: the tray's Quit and
+                            // StopHost must put the applications back on the
+                            // physical sink, and StartHost must route them
+                            // again when there is no launcher involved.
+                            let wanted = if click == sni::Click::StartHost {
+                                "start"
+                            } else {
+                                "stop"
+                            };
+                            if let Err(error) = std::process::Command::new("/usr/bin/systemctl")
+                                .args(["--user", wanted, "lowlat-audio-session.service"])
+                                .status()
+                            {
+                                lowlat_common::log_warn!("tray: audio routing {wanted}: {error}");
+                            }
                             if click == sni::Click::Quit {
                                 std::process::exit(0);
                             }
@@ -1465,14 +1508,15 @@ async fn session_loop(
     // What was being captured the last time every guest was told. Zero until a
     // display has been opened, which is also what a host with no stream has.
     let mut captured: u32 = 0;
+    // The invitation state, loaded once per connection so a rotation ordered
+    // while the socket carries a session is picked up on the next one. Kept
+    // across passes of the loop below, where a tray can turn it on or off.
+    let mut share = share::Share::load();
     // Resent on every connection, not just the first: the service takes it as
     // the frame that registers the session, so a reconnect without it is a
     // connection the service has not associated with this host.
     let _ = client.send_text("__ping__");
-    client.send(
-        "conn_update",
-        &advertisement(name, capacity, occupancy(seam)),
-    )?;
+    advertise(&client, name, capacity, seam, &share)?;
     lowlat_common::log_info!(
         "lowlatd: advertised as {name:?}, capacity {capacity}, {} guest(s) carried over",
         seam.occupancy()
@@ -1515,7 +1559,7 @@ async fn session_loop(
                             lowlat_common::log_info!("lowlatd: duplicate offer ignored: {}", offer.attempt_id);
                             continue;
                         }
-                        let trusted = approval::trusted(&offer);
+                        let trusted = approval::trusted(&offer, share.enabled);
                         let operator = seat::active_uid();
                         if reject_all || (!trusted && (pending.is_some() || operator.is_none() || channel::trays() == 0)) {
                             refuse(&client, &offer.attempt_id, &offer.from)?;
@@ -1631,7 +1675,7 @@ async fn session_loop(
                         }
                         lowlat_common::log_info!("lowlatd: cancelled {}", cancel.attempt_id);
                         peers.remove(&cancel.attempt_id);
-                        client.send("conn_update", &advertisement(name, capacity, occupancy(seam)))?;
+                        advertise(&client, name, capacity, seam, &share)?;
                     }
                     // The service closes with a reason, and the reason is the
                     // only thing that distinguishes a bad session from a host
@@ -1743,6 +1787,25 @@ async fn session_loop(
                         request.attempt
                     );
                 }
+            } else if let Some(ask) = channel::is_share(&asked) {
+                // **A tray action like any other, attributed and gated above.**
+                // The persist error is logged rather than fatal: the share is
+                // live in memory and re-announced either way, and failing the
+                // session over a disk that would not take it is the wrong
+                // trade for a host that is still serving.
+                match ask {
+                    channel::ShareAsk::Enable => {
+                        if let Err(why) = share.enable() {
+                            lowlat_common::log_warn!("lowlatd: share not enabled: {why}");
+                        }
+                    }
+                    channel::ShareAsk::Disable => share.disable(),
+                    channel::ShareAsk::Rotate => share.rotate(),
+                }
+                if let Err(error) = share.persist() {
+                    lowlat_common::log_warn!("lowlatd: share not saved: {error}");
+                }
+                advertise(&client, name, capacity, seam, &share)?;
             } else {
                 app::on_action(seam, settings, who, &asked);
             }
@@ -1753,7 +1816,7 @@ async fn session_loop(
         // the channel decides whether it differs from what it last sent.
         // Nothing is worked out for nobody.
         if channel::trays() > 0 {
-            let mut state = app::state(seam, &mut shown, peers, established);
+            let mut state = app::state(seam, &mut shown, peers, established, &share);
             state["approval"] = pending
                 .as_ref()
                 .map_or(serde_json::Value::Null, approval::Pending::state);
@@ -1884,10 +1947,7 @@ async fn session_loop(
                     // others are in changed too, and a guest that joined
                     // earlier has no way to ask.
                     app::announce_guests(seam);
-                    client.send(
-                        "conn_update",
-                        &advertisement(name, capacity, occupancy(seam)),
-                    )?;
+                    advertise(&client, name, capacity, seam, &share)?;
                 }
                 // The enum is non-exhaustive, so a catch-all is required across
                 // the crate boundary even though it is the shape this project
@@ -1904,10 +1964,7 @@ async fn session_loop(
                     // Told after the reaping, so the roster describes the room
                     // as it is rather than as it was a moment ago.
                     app::announce_guests(seam);
-                    client.send(
-                        "conn_update",
-                        &advertisement(name, capacity, occupancy(seam)),
-                    )?;
+                    advertise(&client, name, capacity, seam, &share)?;
                 }
                 // **Answered here and nowhere below.** The identifier and the
                 // body are this application's protocol rather than the SDK's,
@@ -2108,6 +2165,14 @@ fn prompt_approval(
     mut sender: std::os::unix::net::UnixStream,
     shown: std::sync::Arc<std::sync::Mutex<sni::Shown>>,
 ) {
+    // **A panel may answer instead of a dialog.** When the desktop already
+    // shows the request and takes the decision, opening zenity would ask the
+    // same question twice; the pending request and its thirty-second expiry
+    // stay with the service either way, so silence still fails closed.
+    if std::env::var("LOWLAT_APPROVAL").is_ok_and(|value| value == "panel") {
+        lowlat_common::log_info!("tray: approval handed to the panel");
+        return;
+    }
     let _ = std::thread::Builder::new().name("lowlat-approval".to_string()).spawn(move || {
         let text = format!("{} wants to connect to your desktop.\n\nAllow them to see your screen, hear audio, and use their permitted input devices for this connection?\n\nThis request expires after 30 seconds.", request.label);
         let mut dialog = match std::process::Command::new("/usr/bin/zenity")

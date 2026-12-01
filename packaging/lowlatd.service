@@ -42,6 +42,16 @@ NoNewPrivileges=yes
 RuntimeDirectory=lowlatd
 RuntimeDirectoryMode=0755
 
+# **The invitation secret lives here, and systemd makes it rather than the
+# program.** `ProtectSystem=full` leaves /var writable but a root service
+# creating its own directory by hand would inherit whatever the umask and
+# ambient world allowed; `StateDirectory` creates /var/lib/lowlat owned by the
+# service's user with the mode below, so the file that names a door is never
+# briefly world-readable. 0700 because the secret is a credential: only the
+# host reads it, and nobody else on the machine needs even to list the room.
+StateDirectory=lowlat
+StateDirectoryMode=0700
+
 # The signaling server and session are configuration rather than arguments.
 EnvironmentFile=/etc/lowlat/lowlatd.env
 

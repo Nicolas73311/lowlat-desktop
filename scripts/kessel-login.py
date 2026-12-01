@@ -10,6 +10,7 @@ daemon does on its own; a machine that has been off for a week logs in again.
 
     lowlat-login                      # print what to put in lowlatd.env
     sudo lowlat-login --install       # write it there; leave hosting off
+    sudo lowlat-login --peer          # record the host peer id (KESSEL_SESSION from the env)
     sudo lowlat-login --logout        # revoke the session lowlatd.env carries
 
 Installed as lowlat-login; scripts/kessel-login.py in a checkout.
@@ -115,20 +116,8 @@ def read_env():
         sys.exit("kessel-login: cannot read %s: %s" % (ENV_FILE, error))
 
 
-def install(token):
-    """Put the token on the KESSEL_SESSION line, keeping everything else."""
-    lines = read_env().splitlines()
-    replaced = False
-    for at, line in enumerate(lines):
-        if line.startswith("KESSEL_SESSION="):
-            lines[at] = "KESSEL_SESSION=" + token
-            replaced = True
-    if not replaced:
-        lines.append("KESSEL_SESSION=" + token)
-    # Tokens are opaque environment values. Refuse line injection and shell/
-    # systemd quoting syntax instead of risking an extra environment setting.
-    if any(not (char.isascii() and (char.isalnum() or char in "-_.~+/=")) for char in token):
-        raise ValueError("session token contains unsupported characters")
+def save_env(lines):
+    """Write the settings back atomically and keep the file private (0600)."""
     folder = os.path.dirname(ENV_FILE)
     descriptor, temporary = tempfile.mkstemp(prefix=".lowlat-login-", dir=folder)
     try:
@@ -141,9 +130,57 @@ def install(token):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def validate_session(token):
+    # Tokens are opaque environment values. Refuse line injection and shell/
+    # systemd quoting syntax instead of risking an extra environment setting.
+    if any(not (char.isascii() and (char.isalnum() or char in "-_.~+/=")) for char in token):
+        raise ValueError("session token contains unsupported characters")
+
+
+def validate_peer(peer):
+    # The host peer id is a decimal number from the service. Anything else
+    # (including an embedded newline) would inject a second setting.
+    if any(not (char.isascii() and char.isdigit()) for char in peer):
+        raise ValueError("host peer id must be digits")
+
+
+def set_line(lines, key, value):
+    """Replace the key's line in place, or append one when it is missing."""
+    replaced = False
+    for at, line in enumerate(lines):
+        if line.startswith(key + "="):
+            lines[at] = key + "=" + value
+            replaced = True
+    if not replaced:
+        lines.append(key + "=" + value)
+
+
+def install(token, peer=""):
+    """Put the token and host peer id on their lines, keeping everything else."""
+    peer = "" if peer is None else str(peer)
+    validate_session(token)
+    if peer:
+        validate_peer(peer)
+    lines = read_env().splitlines()
+    set_line(lines, "KESSEL_SESSION", token)
+    set_line(lines, "KESSEL_HOST_PEER", peer)
+    save_env(lines)
     # Changing accounts must not silently reopen hosting. The user starts it
     # from the desktop after login, where visible controls can be checked.
     subprocess.run(["systemctl", "stop", UNIT], check=True)
+
+
+def install_peer(peer):
+    """Update only the host peer id, keeping the session and everything else."""
+    peer = "" if peer is None else str(peer)
+    if not peer:
+        raise ValueError("host peer id is empty")
+    validate_peer(peer)
+    lines = read_env().splitlines()
+    set_line(lines, "KESSEL_HOST_PEER", peer)
+    save_env(lines)
 
 
 def installed_token():
@@ -151,6 +188,54 @@ def installed_token():
         if line.startswith("KESSEL_SESSION="):
             return line[len("KESSEL_SESSION="):].strip()
     return ""
+
+
+def machine_id():
+    try:
+        with open("/etc/machine-id") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def listed_host_peer(token):
+    """The peer id of this machine's host, from the account's host listing."""
+    status, answer = call("GET", "/v2/hosts?mode=desktop", token=token)
+    if status != 200 or not isinstance(answer, dict):
+        sys.exit("kessel-login: cannot list hosts, status=%d %s" % (status, reason(answer)))
+    hosts = answer.get("data")
+    if not isinstance(hosts, list):
+        hosts = answer.get("hosts", [])
+    machine = machine_id()
+    chosen = None
+    for host in hosts:
+        if not isinstance(host, dict):
+            continue
+        # self:true marks this account's own host; device_id is the fallback
+        # for a listing that omits the flag.
+        if host.get("self") is True:
+            chosen = host
+            break
+        if chosen is None and machine and host.get("device_id") == machine:
+            chosen = host
+    if chosen is None:
+        sys.exit("kessel-login: no host for this machine in the account listing")
+    # The service names this number `peer_id`; a listing that predates the
+    # rename carries the same value as `id`, so that is the fallback.
+    ident = chosen.get("peer_id") or chosen.get("id")
+    keys = ", ".join(sorted(str(key) for key in chosen)) or "no fields"
+    if ident is None:
+        sys.exit(
+            "kessel-login: the chosen host carries neither peer_id nor id; "
+            "the host listing has these keys: %s" % keys
+        )
+    peer = str(ident)
+    if not (peer.isascii() and peer.isdigit()):
+        sys.exit(
+            "kessel-login: the chosen host's peer id %r is not a number "
+            "(from peer_id/id); the host listing has these keys: %s" % (peer, keys)
+        )
+    return peer
 
 
 def need_root(what):
@@ -163,7 +248,21 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--install", action="store_true", help="save the session securely and leave hosting off")
     mode.add_argument("--logout", action="store_true", help="revoke the session %s carries" % ENV_FILE)
+    mode.add_argument(
+        "--peer", action="store_true",
+        help="record this machine's host peer id using KESSEL_SESSION from the environment; asks no password",
+    )
     args = parser.parse_args()
+
+    if args.peer:
+        need_root("--peer")
+        token = os.environ.get("KESSEL_SESSION", "").strip()
+        if not token:
+            sys.exit("kessel-login: --peer needs KESSEL_SESSION in the environment")
+        peer = listed_host_peer(token)
+        install_peer(peer)
+        print("kessel-login: host peer %s written to %s" % (peer, ENV_FILE))
+        return
 
     if args.logout:
         need_root("--logout")
@@ -186,7 +285,7 @@ def main():
     name = account_name(token)
     print("kessel-login: logged in as %s, host peer %s" % (name or "?", session.get("host_peer_id", "?")))
     if args.install:
-        install(token)
+        install(token, session.get("host_peer_id", ""))
         print("kessel-login: written securely to %s; open Lowlat from your desktop to start hosting" % ENV_FILE)
     else:
         print("KESSEL_SESSION=" + token)

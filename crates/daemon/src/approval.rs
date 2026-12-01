@@ -20,9 +20,17 @@ pub(crate) struct Pending {
     until: Instant,
 }
 
-pub(crate) fn trusted(offer: &OfferRelay) -> bool {
+/// Whether an offer may begin without a local prompt.
+///
+/// **Sharing closes the one door that could be walked through.** A host that
+/// advertises a secret is one a peer reaches with the link alone, and signaling
+/// grants `skip_approval` to peers it considers already authorized; while an
+/// invitation is live that grant must not be enough, or somebody who was only
+/// ever handed a link would start a stream nobody at this machine agreed to.
+/// The owner is still trusted -- they are the operator.
+pub(crate) fn trusted(offer: &OfferRelay, sharing: bool) -> bool {
     // These fields come from authenticated signaling, never media messages.
-    offer.is_owner || offer.skip_approval
+    offer.is_owner || (offer.skip_approval && !sharing)
 }
 
 impl Pending {
@@ -106,14 +114,29 @@ mod tests {
     fn only_signaling_trust_or_ownership_skips_the_prompt() {
         let mut offer = offer();
         assert!(
-            !trusted(&offer),
+            !trusted(&offer, false),
             "absent approval permission must require consent"
         );
         offer.skip_approval = true;
-        assert!(trusted(&offer));
+        assert!(trusted(&offer, false));
         offer.skip_approval = false;
         offer.is_owner = true;
-        assert!(trusted(&offer));
+        assert!(trusted(&offer, false));
+    }
+
+    /// **A live invitation always costs a local approval** for a peer who is
+    /// not the owner, whatever signaling would otherwise grant.
+    #[test]
+    fn a_shared_host_prompts_a_non_owner_even_when_signaling_would_skip() {
+        let mut offer = offer();
+        offer.skip_approval = true;
+        assert!(
+            !trusted(&offer, true),
+            "an invited guest must be approved locally"
+        );
+        // The owner is still the operator and is still trusted.
+        offer.is_owner = true;
+        assert!(trusted(&offer, true));
     }
 
     #[test]
