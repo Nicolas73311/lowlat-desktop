@@ -9,9 +9,9 @@
 //! use.
 //!
 //! The peer half of the link is the account this host belongs to, read from the
-//! environment the login writes (`KESSEL_HOST_PEER`), and is digits only: the
-//! link is built from it verbatim, so anything else is refused here rather than
-//! put on a listing.
+//! environment the login writes (`KESSEL_HOST_PEER`), and is a base64url token:
+//! the link is built from it verbatim, so anything else is refused here rather
+//! than put on a listing.
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -226,9 +226,14 @@ pub(crate) fn peer_from_env() -> String {
     std::env::var("KESSEL_HOST_PEER").unwrap_or_default()
 }
 
-/// Whether a peer can be put in a link: non-empty, digits only.
+/// Whether a peer can be put in a link: base64url (`[A-Za-z0-9_-]`), 8 to 64
+/// characters. Anything else -- empty, a space, a control character -- is
+/// refused rather than written into the listing.
 pub(crate) fn valid_peer(peer: &str) -> bool {
-    !peer.is_empty() && peer.bytes().all(|byte| byte.is_ascii_digit())
+    (8..=64).contains(&peer.len())
+        && peer
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -282,6 +287,27 @@ mod tests {
         assert!(!Share::valid("01234567 "));
         assert!(!Share::valid("DEADBEEF"));
         assert!(!Share::valid("0123456\u{e9}"));
+    }
+
+    #[test]
+    fn only_base64url_peers_of_eight_to_sixty_four_characters_are_valid() {
+        assert!(valid_peer("3MkV5c6JqRDVhjiNC5BUshzmquH"));
+        assert!(valid_peer("abcdefgh"));
+        assert!(valid_peer("ABCDEFGH"));
+        assert!(valid_peer("01234567"));
+        assert!(valid_peer("a_b-c_9Z"));
+        assert!(valid_peer(&"a".repeat(64)));
+
+        assert!(!valid_peer(""));
+        assert!(!valid_peer("abcdefg")); // too short
+        assert!(!valid_peer(&"a".repeat(65))); // too long
+        assert!(!valid_peer("abcdefg "));
+        assert!(!valid_peer("abcdefg!"));
+        assert!(!valid_peer("abcdefg\n"));
+        assert!(!valid_peer("abcédefg"));
+        assert!(!valid_peer("abc+defg"));
+        assert!(!valid_peer("abc/defg"));
+        assert!(!valid_peer("abc=defg"));
     }
 
     #[test]
@@ -414,11 +440,11 @@ mod tests {
         assert!(!share.enabled);
 
         unsafe {
-            std::env::set_var("KESSEL_HOST_PEER", "4242");
+            std::env::set_var("KESSEL_HOST_PEER", "3MkV5c6JqRDVhjiNC5BUshzmquH");
         }
         assert!(share.enable().is_ok());
         assert!(share.enabled);
-        assert_eq!(share.peer, "4242");
+        assert_eq!(share.peer, "3MkV5c6JqRDVhjiNC5BUshzmquH");
         assert!(Share::valid(&share.secret));
 
         // A secret already present is kept rather than replaced.

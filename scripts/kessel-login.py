@@ -140,10 +140,13 @@ def validate_session(token):
 
 
 def validate_peer(peer):
-    # The host peer id is a decimal number from the service. Anything else
-    # (including an embedded newline) would inject a second setting.
-    if any(not (char.isascii() and char.isdigit()) for char in peer):
-        raise ValueError("host peer id must be digits")
+    # The host peer id is a base64url token from the service (for example
+    # 3MkV5c6JqRDVhjiNC5BUshzmquH). Anything else (including an embedded
+    # space or newline) would inject a second setting or a broken link.
+    if not (8 <= len(peer) <= 64 and all(
+        char.isascii() and (char.isalnum() or char in "-_") for char in peer
+    )):
+        raise ValueError("host peer id must be base64url (8 to 64 characters)")
 
 
 def set_line(lines, key, value):
@@ -220,8 +223,8 @@ def listed_host_peer(token):
             chosen = host
     if chosen is None:
         sys.exit("kessel-login: no host for this machine in the account listing")
-    # The service names this number `peer_id`; a listing that predates the
-    # rename carries the same value as `id`, so that is the fallback.
+    # The service names the peer `peer_id`; a listing that predates the rename
+    # carries the same value as `id`, so that is the fallback.
     ident = chosen.get("peer_id") or chosen.get("id")
     keys = ", ".join(sorted(str(key) for key in chosen)) or "no fields"
     if ident is None:
@@ -230,10 +233,13 @@ def listed_host_peer(token):
             "the host listing has these keys: %s" % keys
         )
     peer = str(ident)
-    if not (peer.isascii() and peer.isdigit()):
+    try:
+        validate_peer(peer)
+    except ValueError:
         sys.exit(
-            "kessel-login: the chosen host's peer id %r is not a number "
-            "(from peer_id/id); the host listing has these keys: %s" % (peer, keys)
+            "kessel-login: the chosen host's peer id %r is not base64url "
+            "(8 to 64 characters, from peer_id/id); the host listing has "
+            "these keys: %s" % (peer, keys)
         )
     return peer
 
