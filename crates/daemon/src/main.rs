@@ -327,9 +327,8 @@ fn advertisement(name: &str, capacity: u32, players: u32, secret: &str) -> ConnU
 /// Announce the host, and the invitation if one is offered.
 ///
 /// **Said out loud, because a secret is a door.** A host that turns into an
-/// invite-only one changes who can reach it, and the link is the one thing an
-/// operator has to be able to read back; logging both makes a rotation visible
-/// in the service journal rather than only on the listing.
+/// invite-only one changes who can reach it; the journal records that the
+/// listing is invite-only and for which peer, never the secret or the link.
 fn advertise(
     client: &Client,
     name: &str,
@@ -338,12 +337,11 @@ fn advertise(
     share: &share::Share,
 ) -> Result<(), lowlat_kessel::Error> {
     let secret = share.advertised();
-    let link = if secret.is_empty() {
-        String::new()
-    } else {
-        share::Share::link(&share.peer, secret)
-    };
-    lowlat_common::log_info!("lowlatd: advertised secret={secret} link={link}");
+    lowlat_common::log_info!(
+        "lowlatd: advertised share enabled={} peer={}",
+        share.enabled,
+        share.peer
+    );
     client.send(
         "conn_update",
         &advertisement(name, capacity, occupancy(seam), secret),
