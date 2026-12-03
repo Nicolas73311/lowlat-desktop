@@ -29,21 +29,11 @@ pub(crate) const FILE: &str = "/var/lib/lowlat/share.json";
 const SECRET_LEN: usize = 8;
 
 /// The invitation state: whether it is offered, for which peer, and the secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Share {
     pub(crate) enabled: bool,
     pub(crate) peer: String,
     pub(crate) secret: String,
-}
-
-impl Default for Share {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            peer: String::new(),
-            secret: String::new(),
-        }
-    }
 }
 
 impl Share {
