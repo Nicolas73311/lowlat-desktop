@@ -13,6 +13,16 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup toolchain install 1.98.1 --profile minimal --component rustfmt --component clippy
+      # The colour conversion is checked against a reference computed on the
+      # processor, and that check runs on the software driver rather than
+      # needing a graphics card. It is the only thing that catches a wrong
+      # colour matrix: comparing a converted desktop against its source is
+      # nearly blind to one, because a desktop is mostly grey and a grey pixel
+      # carries no colour for a matrix to act on.
+      - name: Install a graphics driver for the conversion test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libegl1 libgl1-mesa-dri libgbm1 vulkan-tools
       - name: Format
         run: cargo +1.98.1 fmt --all --check
       - name: Lints
