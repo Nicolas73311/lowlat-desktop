@@ -463,9 +463,9 @@ something does.
 **It is one channel with two roles, not two channels.** The tray needs the same two directions
 the helper does -- state pushed as it changes, and questions that get one answer -- so it
 speaks the same framing and announces its role in the first frame. What differs between the
-two is authorisation rather than transport, and that difference is the whole of it: a helper
-makes statements about its own session and is trusted with exactly that, while a tray acts on
-the host, and kicking a guest is not something any local user may do.
+two is what each may do rather than transport: a helper makes statements about its own session
+and is trusted with exactly that, while a tray acts on the host. Both are admitted only for root
+or the uid of the active seat, so kicking a guest is not something any local user may do.
 
 #### What it is for
 
@@ -582,10 +582,11 @@ the ceiling those carry.
 
 #### Who may connect, and where
 
-The socket is reachable by local accounts, but a tray must authenticate with
-kernel peer credentials as root or the active desktop account before receiving
-state. Each control action is checked again because the desktop owner may have
-changed since connection. Helpers report only about their own UID.
+The socket is reachable by local accounts, but a tray or a helper must
+authenticate with kernel peer credentials as root or the active desktop account
+before receiving state or reporting. Each control action is checked again
+because the desktop owner may have changed since connection. Helpers report
+only about their own UID.
 
 Guest permissions come from the authenticated signaling offer. The machine owner
 and peers with `skip_approval` connect directly. Other peers wait for a local
@@ -876,7 +877,7 @@ None of this reaches the protocol core, the IO shell's logic, or the public API.
 | framebuffer export, classic module of the second vendor | open, not run here, off the path |
 | virtual display | open: the software virtual driver is absent from this kernel |
 | audio capture surface | **closed**: the session's sound server, reached over its own socket, no helper (§7) |
-| local channel authorisation | **deferred**: any local user may act, credentials are recorded, and the criterion is one comparison when it is wanted (§5.1) |
+| local channel authorisation | **closed**: tray and helper connections are refused unless root or the active seat's uid; the socket stays 0666 and authorisation is in the greeting (§5.1) |
 
 Six of the ten were closed by one probe, run before Phase 0 rather than at Phase 9. A second
 run of the same probe on different hardware closed the seventh (§3.2), and the first run of the

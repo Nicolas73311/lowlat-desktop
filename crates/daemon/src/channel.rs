@@ -46,9 +46,9 @@ const HELLO_MS: u64 = 5_000;
 /// How many session-side programs may be connected at once.
 ///
 /// A helper and a tray, and room for a replacement arriving before its
-/// predecessor's socket closes. **Bounded because any local user may connect**
-/// (docs/07-platforms.md section 5.1): without a cap, one that opens
-/// connections in a loop costs a thread each.
+/// predecessor's socket closes. **Bounded although the socket admits any local
+/// user** (docs/07-platforms.md section 5.1): a connection refused at hello
+/// still costs a thread, so one that opens them in a loop is capped.
 const CONNECTIONS: usize = 8;
 
 static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -101,6 +101,18 @@ fn may_stop(peer: Peer, active_uid: Option<u32>, service_uid: u32) -> bool {
 pub(crate) fn may_control(peer: Peer) -> bool {
     // SAFETY: reading this process's own identity.
     may_stop(peer, crate::seat::active_uid(), unsafe { libc::getuid() })
+}
+
+/// Whether a connection that announced this role may go on to act.
+///
+/// **Both roles act for the operator at the seat.** A helper speaks for the
+/// session and a tray acts on the host, and either is the person at the
+/// keyboard or root; the socket's mode admits anyone to ask, and this is where
+/// the protocol says no (docs/07-platforms.md section 5.1).
+fn may_admit(role: Role, peer: Peer, active_uid: Option<u32>, service_uid: u32) -> bool {
+    match role {
+        Role::Helper | Role::Tray => may_stop(peer, active_uid, service_uid),
+    }
 }
 
 /// The kernel-authenticated local operator may stop the already privileged
@@ -268,10 +280,10 @@ pub(crate) fn listen() {
 
 /// Bind the socket, replacing whatever a previous run left there.
 ///
-/// **World-writable, deliberately.** Any local user may connect, which is a
-/// deferral with its cost written down rather than a position
-/// (docs/07-platforms.md section 5.1); a mode that said otherwise here would
-/// be an authorisation scheme hidden in a file permission.
+/// **World-writable, deliberately.** Any local user may open the socket; the
+/// protocol then admits only root or the active operator's uid
+/// (docs/07-platforms.md section 5.1). Authorisation lives in the greeting
+/// rather than in a file mode that could drift from it.
 fn bind(path: &str) -> std::io::Result<UnixListener> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         std::fs::create_dir_all(parent)?;
@@ -568,9 +580,18 @@ fn serve(mut stream: UnixStream) {
     let Some(greeting) = greet(&mut stream) else {
         return;
     };
-    if greeting.role == Role::Tray && !may_control(greeting.peer) {
+    if !may_admit(
+        greeting.role,
+        greeting.peer,
+        crate::seat::active_uid(),
+        unsafe {
+            // SAFETY: reading the identity of this service's own process.
+            libc::getuid()
+        },
+    ) {
         lowlat_common::log_warn!(
-            "channel: unauthorized tray refused, uid={}",
+            "channel: unauthorized {} refused, uid={}",
+            greeting.role.name(),
             greeting.peer.uid
         );
         return;
@@ -1165,6 +1186,25 @@ mod tests {
         assert!(!super::may_stop(peer(1001), Some(1000), 0));
         assert!(!super::may_stop(peer(1000), None, 0));
         assert!(super::may_stop(peer(1000), None, 1000));
+    }
+
+    /// **A helper is gated exactly like a tray.** Both speak for the operator
+    /// at the seat, so a connection from another uid is refused before it can
+    /// say anything, whether it announced a helper or a tray.
+    #[test]
+    fn only_root_or_the_active_operator_may_connect_as_either_role() {
+        let peer = |uid| super::Peer {
+            pid: 1,
+            uid,
+            gid: uid,
+        };
+        for role in [super::Role::Helper, super::Role::Tray] {
+            assert!(super::may_admit(role, peer(0), Some(1000), 0));
+            assert!(super::may_admit(role, peer(1000), Some(1000), 0));
+            assert!(!super::may_admit(role, peer(1001), Some(1000), 0));
+            assert!(!super::may_admit(role, peer(1000), None, 0));
+            assert!(super::may_admit(role, peer(1000), None, 1000));
+        }
     }
     use super::*;
 

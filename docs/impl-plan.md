@@ -1678,11 +1678,12 @@ and deciding its shape without one of its two customers in front of it.
   an ownership held for as long as the selection is, not a value written once. **One desktop's
   mechanism so far**, announced through the capability, so a session that has none says so and
   the service answers the honest way rather than waiting.
-- [x] **The peer's credentials read and recorded on every connection**, and one place where a
-  criterion would go. **Which credential authorises a host action is deferred**: any local user
-  may act, and [07 §5.1](07-platforms.md) names what that costs. *The place exists where a
-  connection announces its role, and since 2026-09-11 a kick and a change to the stream both
-  carry the connection's pid and uid on the line that records them.*
+- [x] **The peer's credentials read and recorded on every connection**, and the criterion applied
+  where a connection announces its role. **Root or the uid of the active seat may connect as
+  either role**: a helper or tray from any other local user is refused at hello, and
+  [07 §5.1](07-platforms.md) states it. *The place exists where a connection announces its role,
+  and since 2026-09-11 a kick and a change to the stream both carry the connection's pid and uid
+  on the line that records them.*
 - [x] **The tray over the same socket, announcing the other role.** Built 2026-09-11 as
   `lowlatd tray`, a third role of the one binary, because the desktop draws it: a status
   notifier item on the session bus, no toolkit linked, so the reason it was to be a separate
@@ -1719,11 +1720,13 @@ and deciding its shape without one of its two customers in front of it.
    2026-09-11 against the running service, each connect and each departure on the log, the
    watcher's item list back to what it was; as with item 2, a run with a guest seated is owed.*
 4. **A host action names who asked for it.** The connection's credentials appear on the line
-   that records a kick or a settings change, so it can be attributed. Authorising on them is
-   deferred and the criterion is not built ([07 §5.1](07-platforms.md)). *Passed 2026-09-11:
-   a rate change and a kick clicked over the bus each landed as one line naming the tray's pid
-   and uid; then from the panel with a stock client seated, the rate change reached the live
-   stream and the kick ended the client with the status it renders as kicked.*
+   that records a kick or a settings change, so it can be attributed. **The criterion is built**
+   ([07 §5.1](07-platforms.md)): a tray or helper whose uid is neither root's nor the active
+   seat's is refused at hello, and the credentials remain on the line that records the action.
+   *Passed 2026-09-11: a rate change and a kick clicked over the bus each landed as one line
+   naming the tray's pid and uid; then from the panel with a stock client seated, the rate
+   change reached the live stream and the kick ended the client with the status it renders as
+   kicked.*
 5. **The session role cannot be selected by a flag** appearing anywhere in the command line,
    only by the first argument. *Named regression test: it is a privilege boundary, not a parsing
    preference.*

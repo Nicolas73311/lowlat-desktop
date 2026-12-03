@@ -515,10 +515,11 @@ pub(crate) const KICKED: i32 = 5;
 
 /// Act on what a tray asked for, saying who asked.
 ///
-/// **The credentials are on the line, and nothing else gates on them yet.**
-/// Any local user may act, which is a deferral with its cost written down
-/// (docs/07-platforms.md section 5.1); what keeps it a deferral is that a
-/// kick or a change can be attributed afterwards.
+/// **The credentials are on the line, and the greeting already refused any
+/// other uid.** The socket is 0666, but only root or the uid of the active
+/// seat may connect as a tray or helper (docs/07-platforms.md section 5.1);
+/// each action is checked again because the owner may change after hello, and
+/// a kick or a change is attributed on the line that records it.
 pub(crate) fn on_action(
     seam: &mut Admission,
     chat: &mut Chat,
