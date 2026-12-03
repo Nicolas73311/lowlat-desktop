@@ -21,11 +21,19 @@
 //! A client asks 9 and 10 on connecting and again after it acts, so both
 //! answers have to be cheap and neither may block.
 
+use std::collections::VecDeque;
+
 use lowlat_host::admission::Admission;
 use lowlat_host::display::{Display, Selectable};
 
 /// Sub-identifiers, as the client that speaks this uses them.
 mod id {
+    /// Chat, in both directions, as UTF-8 text.
+    ///
+    /// **Zero is the identifier the established client already uses**, and a
+    /// host that rebroadcasts a guest's message to the room is what its own
+    /// clients expect to hear it through.
+    pub(crate) const CHAT: u32 = 0;
     /// What the client asks with.
     pub(crate) const QUERY_CONFIG: u32 = 9;
     pub(crate) const QUERY_OUTPUTS: u32 = 10;
@@ -55,7 +63,7 @@ mod id {
 /// anybody copies on this desktop. Applies to what is sent as well as to what
 /// arrives.
 pub(crate) const fn carries_user_text(id: u32) -> bool {
-    matches!(id, id::CLIPBOARD)
+    matches!(id, id::CLIPBOARD | id::CHAT)
 }
 
 /// Which way copied text may travel for one guest.
@@ -102,6 +110,118 @@ impl Clipboard {
     const fn gives_to(self, owner: bool) -> bool {
         owner || matches!(self, Self::Both)
     }
+}
+
+/// The longest chat text kept, in bytes.
+///
+/// **A chat line is short, and the state is repeated as a whole.** Fifty of
+/// these plus a name is well under the channel's frame ceiling, and a text
+/// past the cap is cut at a character boundary rather than refused: a client
+/// that typed a long line still meant to say it.
+pub(crate) const CHAT_TEXT_MAX: usize = 1023;
+
+/// How many chat messages are kept for the panel.
+pub(crate) const CHAT_MAX: usize = 50;
+
+/// The longest name kept beside a message, in bytes.
+///
+/// **A name comes from signaling rather than from this host**, so its length
+/// is not this program's to assume. Capped for the same reason as the text:
+/// the state carries every message it has.
+const CHAT_NAME_MAX: usize = 64;
+
+/// One chat line, as the panel is shown it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Message {
+    /// Monotonic across the ring, so a panel can tell two identical lines
+    /// apart and order them.
+    pub(crate) seq: u64,
+    /// The guest that sent it, or `None` for the desktop.
+    pub(crate) guest: Option<u32>,
+    pub(crate) name: String,
+    pub(crate) text: String,
+    /// Unix seconds.
+    pub(crate) ts: u64,
+}
+
+/// The chat ring: the last few lines, and nothing on disk.
+///
+/// **In memory on purpose.** Chat is a live conversation beside a stream, not
+/// a mailbox; keeping it on disk would make this daemon the place to look for
+/// what somebody said after the fact, which is not what it is for.
+#[derive(Debug, Default)]
+pub(crate) struct Chat {
+    messages: VecDeque<Message>,
+    next: u64,
+}
+
+impl Chat {
+    /// Add one line, if it carries anything beyond whitespace once its
+    /// terminator is cut.
+    ///
+    /// **The text is cut here rather than at every caller**, so a line that
+    /// reached the ring is one the panel and the guests can both be sent
+    /// without asking how long it is again.
+    pub(crate) fn record(&mut self, guest: Option<u32>, name: &str, text: &str, ts: u64) -> bool {
+        // A C string ends at its first terminator, and an embedded one is a
+        // peer framing its body differently rather than text somebody typed.
+        let text = text.split('\0').next().unwrap_or_default();
+        if text.trim().is_empty() {
+            return false;
+        }
+        let text = clipped(text, CHAT_TEXT_MAX);
+        let name = clipped(name, CHAT_NAME_MAX);
+        self.next = self.next.saturating_add(1);
+        if self.messages.len() >= CHAT_MAX {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(Message {
+            seq: self.next,
+            guest,
+            name: name.to_owned(),
+            text: text.to_owned(),
+            ts,
+        });
+        true
+    }
+
+    pub(crate) fn messages(&self) -> impl Iterator<Item = &Message> {
+        self.messages.iter()
+    }
+}
+
+/// The longest prefix of `text` that is at most `max` bytes and ends on a
+/// character boundary.
+fn clipped(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The text of a chat body, if it carries any.
+///
+/// **UTF-8 is the contract and is not repaired.** A body that is not valid
+/// UTF-8 is a different message rather than a chat line to guess at, and the
+/// caller logs its size without the bytes.
+fn chat_text(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let text = text.split('\0').next().unwrap_or_default();
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(clipped(text, CHAT_TEXT_MAX).to_owned())
+}
+
+/// The current time in Unix seconds, or zero before the epoch.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 /// The settings this host was started with.
@@ -267,12 +387,35 @@ fn describe(
 /// visible rather than silently swallowed.
 pub(crate) fn on_message(
     seam: &mut Admission,
+    chat: &mut Chat,
     guest: u32,
+    name: &str,
     id: u32,
     body: &[u8],
     settings: &Settings,
 ) -> bool {
     match id {
+        // **Stored and then said again to the room.** The client that speaks
+        // this draws a chat line only from what the host sends, so a message
+        // kept here and not rebroadcast would be visible on the panel and
+        // nowhere else. The sender hears its own line back because the
+        // broadcast API takes every guest and has no way to name exceptions.
+        id::CHAT => {
+            let Some(text) = chat_text(body) else {
+                lowlat_common::log_info!(
+                    "lowlatd: guest {guest} sent a chat of {} bytes with no usable text, ignoring it",
+                    body.len()
+                );
+                return true;
+            };
+            chat.record(Some(guest), name, &text, unix_now());
+            let reached = seam.send_user_data_all(id::CHAT, text.as_bytes());
+            lowlat_common::log_info!(
+                "lowlatd: guest {guest} sent a chat of {} bytes, rebroadcast to {reached} guest(s)",
+                text.len()
+            );
+            true
+        }
         id::QUERY_CONFIG => {
             let described = describe(
                 seam.picture(),
@@ -378,6 +521,7 @@ pub(crate) const KICKED: i32 = 5;
 /// kick or a change can be attributed afterwards.
 pub(crate) fn on_action(
     seam: &mut Admission,
+    chat: &mut Chat,
     settings: &Settings,
     who: crate::channel::Peer,
     body: &[u8],
@@ -412,6 +556,9 @@ pub(crate) fn on_action(
         } else {
             lowlat_common::log_info!("lowlatd: {by} asked to kick guest {guest}, who is not here");
         }
+    }
+    if let Some(ask) = crate::channel::is_chat(body) {
+        chat_to_guests(seam, chat, &ask, &by);
     }
     // **The same reader a guest's request goes to**, so what a tray may change
     // and what a guest may change are one rule rather than two that drift.
@@ -453,6 +600,7 @@ pub(crate) fn state(
     peers: &std::collections::HashMap<String, crate::Introduced>,
     established: &std::collections::HashSet<String>,
     share: &crate::share::Share,
+    chat: &Chat,
 ) -> serde_json::Value {
     let captured = seam.captured();
     if captured != shown.captured {
@@ -505,6 +653,21 @@ pub(crate) fn state(
             })
         })
         .collect();
+    // **Oldest first, which is how a conversation is read.** The ring already
+    // holds them in that order, and the cap is applied where a line is added
+    // rather than here, so this array has a fixed ceiling whatever happened.
+    let messages: Vec<serde_json::Value> = chat
+        .messages()
+        .map(|message| {
+            serde_json::json!({
+                "seq": message.seq,
+                "guest": message.guest,
+                "name": message.name,
+                "text": message.text,
+                "ts": message.ts,
+            })
+        })
+        .collect();
     serde_json::json!({
         "output": shown.output,
         "width": width,
@@ -513,6 +676,7 @@ pub(crate) fn state(
         "bitrate": bitrate_mbps,
         "codec": codec,
         "guests": guests,
+        "messages": messages,
         "share": share.json(),
     })
 }
@@ -535,6 +699,30 @@ pub(crate) fn clipboard_to_guests(seam: &mut Admission, settings: &Settings, tex
     lowlat_common::log_info!(
         "lowlatd: the desktop's clipboard of {} bytes reached {reached} guest(s)",
         text.len()
+    );
+}
+
+/// Send a chat line the desktop wrote, and keep it for the panel.
+///
+/// **Kept whether or not anybody is in the room**, because the panel is local
+/// and what the host said is part of the conversation it is showing. The
+/// sender is always `Host` and the ring's guest is always `None`; a direct
+/// line names its target on the wire and not in the history.
+pub(crate) fn chat_to_guests(
+    seam: &mut Admission,
+    chat: &mut Chat,
+    ask: &crate::channel::ChatAsk,
+    by: &str,
+) {
+    let reached = match ask.guest {
+        Some(guest) => usize::from(seam.send_user_data(guest, id::CHAT, ask.text.as_bytes())),
+        None => seam.send_user_data_all(id::CHAT, ask.text.as_bytes()),
+    };
+    chat.record(None, "Host", &ask.text, unix_now());
+    lowlat_common::log_info!(
+        "lowlatd: chat from {by} of {} bytes reached {reached} guest(s), direct={:?}",
+        ask.text.len(),
+        ask.guest
     );
 }
 
@@ -1188,6 +1376,22 @@ mod tests {
         }
     }
 
+    fn seam() -> Admission {
+        Admission::new(lowlat_host::admission::Config {
+            microphone: None,
+            pad_sink: None,
+            exclusive_pointer: false,
+            rumble_probe: false,
+            exclusive_hold_ms: lowlat_host::floor::HOLD_MS,
+            cg_level: 1,
+            base_port: 0,
+            shared_address_space: false,
+            max_guests: 1,
+            servers: Vec::new(),
+            stream: None,
+        })
+    }
+
     /// **A panel told the startup value shows a change that never happened.**
     /// The rate, the frame rate and the repeated-picture permission are live,
     /// so a guest may have moved one a moment ago; describing from the
@@ -1577,6 +1781,164 @@ mod tests {
         assert_eq!(asked_fps(&parsed, 90, 0), 144);
     }
 
+    /// **The ring is bounded and its numbers keep moving.** A panel uses the
+    /// sequence to tell two identical lines apart, so dropping the oldest
+    /// must not restart or reuse a number.
+    #[test]
+    fn the_chat_ring_keeps_the_newest_and_numbers_them_forever() {
+        let mut chat = Chat::default();
+        for number in 1..=CHAT_MAX + 5 {
+            let text = format!("line {number}");
+            assert!(chat.record(Some(1), "guest 1", &text, u64::try_from(number).unwrap()));
+        }
+        assert_eq!(chat.messages().count(), CHAT_MAX);
+        let messages: Vec<&Message> = chat.messages().collect();
+        assert_eq!(messages.first().map(|m| m.seq), Some(6));
+        assert_eq!(
+            messages.last().map(|m| m.seq),
+            Some(u64::try_from(CHAT_MAX + 5).unwrap())
+        );
+        assert_eq!(messages.first().map(|m| m.text.as_str()), Some("line 6"));
+
+        // **A line past the cap is cut on a character boundary.** The two
+        // bytes of `é` cannot be split, so the cut lands before it.
+        let long = format!("{}é", "a".repeat(CHAT_TEXT_MAX - 1));
+        assert!(chat.record(None, "Host", &long, 0));
+        let kept = chat.messages().last().expect("the new line");
+        assert_eq!(kept.text.len(), CHAT_TEXT_MAX - 1);
+        assert!(kept.text.is_char_boundary(kept.text.len()));
+
+        // **Nothing that reads as empty is stored, and nothing is numbered.**
+        let before = chat.messages().last().map(|m| m.seq);
+        for empty in ["", "   ", "\0", "\n\t"] {
+            assert!(!chat.record(None, "Host", empty, 0), "{empty:?} was kept");
+        }
+        assert_eq!(chat.messages().last().map(|m| m.seq), before);
+    }
+
+    /// **A full ring still fits the channel the panel reads it over.** The
+    /// worst case is ASCII control characters, which JSON expands sixfold;
+    /// the cap on lines, text and name is what keeps this bounded.
+    #[test]
+    fn a_full_chat_ring_stays_under_the_channel_frame_ceiling() {
+        let mut chat = Chat::default();
+        let text = "\u{1}".repeat(CHAT_TEXT_MAX);
+        let name = "\u{1}".repeat(CHAT_NAME_MAX);
+        for _ in 0..CHAT_MAX {
+            assert!(chat.record(None, &name, &text, u64::MAX));
+        }
+        let seam = seam();
+        let state = state(
+            &seam,
+            &mut Shown::default(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
+            &crate::share::Share::default(),
+            &chat,
+        );
+        let frame = serde_json::json!({ "state": state }).to_string();
+        assert!(
+            frame.len() < crate::channel::MAX_FRAME,
+            "{} bytes is over the channel's ceiling",
+            frame.len()
+        );
+    }
+
+    /// **An inbound chat is in the ring and in the state the panel reads.**
+    /// The name is the one signaling introduced, and the body is not logged
+    /// anywhere on this path.
+    #[test]
+    fn an_inbound_chat_is_kept_and_serialised_oldest_first() {
+        let mut seam = seam();
+        let mut chat = Chat::default();
+        assert!(on_message(
+            &mut seam,
+            &mut chat,
+            3,
+            "Alice",
+            0,
+            b"hello there",
+            &settings()
+        ));
+        assert!(on_message(
+            &mut seam,
+            &mut chat,
+            4,
+            "Bob",
+            0,
+            b"and again\0trailing",
+            &settings()
+        ));
+        assert_eq!(chat.messages().count(), 2);
+        let state = state(
+            &seam,
+            &mut Shown::default(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
+            &crate::share::Share::default(),
+            &chat,
+        );
+        let messages = state
+            .get("messages")
+            .and_then(serde_json::Value::as_array)
+            .expect("an array of messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].get("seq").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(messages[0].get("guest").and_then(|v| v.as_u64()), Some(3));
+        assert_eq!(
+            messages[0].get("name").and_then(|v| v.as_str()),
+            Some("Alice")
+        );
+        assert_eq!(
+            messages[0].get("text").and_then(|v| v.as_str()),
+            Some("hello there")
+        );
+        assert!(
+            messages[0].get("ts").and_then(|v| v.as_u64()).is_some(),
+            "a message carries when it was said"
+        );
+        assert_eq!(messages[1].get("seq").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(
+            messages[1].get("text").and_then(|v| v.as_str()),
+            Some("and again"),
+            "the terminator ends the text"
+        );
+    }
+
+    /// **What the desktop sends is in the ring too**, with no guest number and
+    /// the one name the panel knows it by, whether it went to the room or to
+    /// one guest.
+    #[test]
+    fn a_host_chat_is_kept_with_no_guest() {
+        let mut seam = seam();
+        let mut chat = Chat::default();
+        chat_to_guests(
+            &mut seam,
+            &mut chat,
+            &crate::channel::ChatAsk {
+                guest: None,
+                text: "to the room".to_string(),
+            },
+            "tray",
+        );
+        chat_to_guests(
+            &mut seam,
+            &mut chat,
+            &crate::channel::ChatAsk {
+                guest: Some(2),
+                text: "to guest 2".to_string(),
+            },
+            "tray",
+        );
+        let messages: Vec<&Message> = chat.messages().collect();
+        assert_eq!(messages.len(), 2);
+        for message in &messages {
+            assert_eq!(message.guest, None);
+            assert_eq!(message.name, "Host");
+        }
+        assert_eq!(messages[1].text, "to guest 2");
+    }
+
     /// A body for a language this host does not speak is reported as
     /// unhandled rather than swallowed.
     #[test]
@@ -1594,21 +1956,58 @@ mod tests {
             servers: Vec::new(),
             stream: None,
         });
-        assert!(!on_message(&mut seam, 1, 0, b"Hello host", &settings()));
+        assert!(carries_user_text(0), "chat must not be logged");
+        let mut chat = Chat::default();
+        assert!(on_message(
+            &mut seam,
+            &mut chat,
+            1,
+            "guest 1",
+            0,
+            b"Hello host",
+            &settings()
+        ));
+        assert_eq!(chat.messages().count(), 1);
         assert!(!on_message(
             &mut seam,
+            &mut chat,
             1,
+            "guest 1",
             99,
             b"from a newer client",
             &settings()
         ));
-        assert!(on_message(&mut seam, 1, 9, b"", &settings()));
+        assert!(on_message(
+            &mut seam,
+            &mut chat,
+            1,
+            "guest 1",
+            9,
+            b"",
+            &settings()
+        ));
         // **Claimed even with the clipboard off**, because refusing is this
         // host's answer rather than a message it did not understand.
-        assert!(on_message(&mut seam, 1, 7, b"copied", &settings()));
+        assert!(on_message(
+            &mut seam,
+            &mut chat,
+            1,
+            "guest 1",
+            7,
+            b"copied",
+            &settings()
+        ));
         // **Claimed with no guest of that number to ask.** The identifier is
         // one this host speaks; whether there was anybody to type it for is a
         // different question and not what this answer means.
-        assert!(on_message(&mut seam, 1, 14, b"", &settings()));
+        assert!(on_message(
+            &mut seam,
+            &mut chat,
+            1,
+            "guest 1",
+            14,
+            b"",
+            &settings()
+        ));
     }
 }

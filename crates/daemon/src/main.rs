@@ -1408,6 +1408,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut peers: std::collections::HashMap<String, Introduced> = std::collections::HashMap::new();
     let mut established: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // **The room's conversation outlives one signaling connection.** A guest's
+    // media path does, and reconnecting the service must not erase what the
+    // panel was showing beside it.
+    let mut chat = app::Chat::default();
     let mut backoff = Backoff::new();
 
     let serving = async {
@@ -1423,6 +1427,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     match session_loop(
                         client,
                         &mut seam,
+                        &mut chat,
                         &mut peers,
                         &mut established,
                         &name,
@@ -1496,6 +1501,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
 async fn session_loop(
     mut client: Client,
     seam: &mut Admission,
+    chat: &mut app::Chat,
     peers: &mut std::collections::HashMap<String, Introduced>,
     established: &mut std::collections::HashSet<String>,
     name: &str,
@@ -1805,7 +1811,7 @@ async fn session_loop(
                 }
                 advertise(&client, name, capacity, seam, &share)?;
             } else {
-                app::on_action(seam, settings, who, &asked);
+                app::on_action(seam, chat, settings, who, &asked);
             }
         }
         // **Said on every pass while somebody is looking, and sent on
@@ -1814,7 +1820,7 @@ async fn session_loop(
         // the channel decides whether it differs from what it last sent.
         // Nothing is worked out for nobody.
         if channel::trays() > 0 {
-            let mut state = app::state(seam, &mut shown, peers, established, &share);
+            let mut state = app::state(seam, &mut shown, peers, established, &share, chat);
             state["approval"] = pending
                 .as_ref()
                 .map_or(serde_json::Value::Null, approval::Pending::state);
@@ -1989,7 +1995,19 @@ async fn session_loop(
                             })
                             .collect()
                     };
-                    let spoken = app::on_message(seam, guest, id, &text, settings);
+                    // **The name comes from the peer map rather than the
+                    // body.** A guest does not get to choose what the panel
+                    // calls it; signaling introduced it, and the fallback is
+                    // the number this host gave it.
+                    let name = seam
+                        .guests()
+                        .into_iter()
+                        .find(|known| known.number == guest)
+                        .and_then(|known| peers.get(&known.attempt))
+                        .map(|peer| peer.name.as_str())
+                        .filter(|name| !name.is_empty())
+                        .map_or_else(|| format!("guest {guest}"), str::to_owned);
+                    let spoken = app::on_message(seam, chat, guest, &name, id, &text, settings);
                     lowlat_common::log_info!(
                         "lowlatd: guest {guest} sent id={id} len={} {}body={printable}",
                         text.len(),

@@ -34,7 +34,7 @@ const VERSION: u64 = 1;
 ///
 /// Sized for the largest thing that will cross: copied text, which is already
 /// refused above the ceiling an application message carries.
-const MAX_FRAME: usize = 1 << 20;
+pub(crate) const MAX_FRAME: usize = 1 << 20;
 
 /// How long a connection has to say what it is.
 ///
@@ -962,6 +962,38 @@ pub(crate) fn is_clipboard(body: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A chat line a tray asked to send: `{"chat":{"text":"..."}}` to the room,
+/// or `{"chat":{"guest":3,"text":"..."}}` to one guest.
+///
+/// **The limits are the ring's, applied before anything reaches the wire.**
+/// A line that cannot be stored cannot be sent either, and a peer is told
+/// nothing about why an oversized or terminator-carrying line was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChatAsk {
+    pub(crate) guest: Option<u32>,
+    pub(crate) text: String,
+}
+
+/// Whether a frame asks for a chat line, and what it says.
+pub(crate) fn is_chat(body: &[u8]) -> Option<ChatAsk> {
+    let parsed = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    let chat = parsed.get("chat")?.as_object()?;
+    let text = chat.get("text")?.as_str()?;
+    if text.trim().is_empty() || text.len() > crate::app::CHAT_TEXT_MAX || text.contains('\0') {
+        return None;
+    }
+    // **Present means an integer.** Absent is the room, and a `null` is not a
+    // guest to be guessed at; the panel can leave the field out.
+    let guest = match chat.get("guest") {
+        Some(value) => Some(u32::try_from(value.as_u64()?).ok()?),
+        None => None,
+    };
+    Some(ChatAsk {
+        guest,
+        text: text.to_owned(),
+    })
+}
+
 /// The layout a frame carries, as the session laid it out.
 ///
 /// **Every field is optional on the way in as it is on the way out.** A
@@ -1674,6 +1706,57 @@ mod tests {
         let (mut a, mut b) = pair();
         write_frame(&mut a, b"{not json").expect("written");
         assert!(greet(&mut b).is_none());
+    }
+
+    /// **A chat line is read only when it is one a peer could accept.** The
+    /// text is the ring's limit in bytes, not characters, and a terminator is
+    /// refused rather than sent and silently cut at the far end.
+    #[test]
+    fn only_a_well_formed_chat_line_is_read() {
+        assert_eq!(
+            is_chat(br#"{"chat":{"text":"hello"}}"#),
+            Some(ChatAsk {
+                guest: None,
+                text: "hello".to_string(),
+            })
+        );
+        assert_eq!(
+            is_chat(br#"{"chat":{"guest":7,"text":"hello"}}"#),
+            Some(ChatAsk {
+                guest: Some(7),
+                text: "hello".to_string(),
+            })
+        );
+
+        let longest = "a".repeat(crate::app::CHAT_TEXT_MAX);
+        let body = format!(r#"{{"chat":{{"text":"{longest}"}}}}"#);
+        assert!(
+            is_chat(body.as_bytes()).is_some(),
+            "the cap itself is usable"
+        );
+
+        let too_long = "a".repeat(crate::app::CHAT_TEXT_MAX + 1);
+        let body = format!(r#"{{"chat":{{"text":"{too_long}"}}}}"#);
+        assert_eq!(is_chat(body.as_bytes()), None, "past the cap");
+
+        for body in [
+            br#"{}"#.as_slice(),
+            br#"{"chat":"hello"}"#,
+            br#"{"chat":{}}"#,
+            br#"{"chat":{"text":""}}"#,
+            br#"{"chat":{"text":"   "}}"#,
+            br#"{"chat":{"text":5}}"#,
+            br#"{"chat":{"text":"hello","guest":"2"}}"#,
+            br#"{"chat":{"text":"hello","guest":-1}}"#,
+            br#"{"chat":{"text":"hello","guest":1.5}}"#,
+            br#"{"chat":{"text":"hello","guest":null}}"#,
+            br#"{"chat":{"text":"hello","guest":4294967296}}"#,
+            br#"{"chat":{"text":"a\u0000b"}}"#,
+            br#"{"kick":3}"#,
+            b"not json",
+        ] {
+            assert_eq!(is_chat(body), None, "read {body:?} as chat");
+        }
     }
 
     /// The three shapes a tray uses for the invitation, and the things that
