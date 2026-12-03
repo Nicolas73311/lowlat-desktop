@@ -396,7 +396,10 @@ mod tests {
         assert_eq!(Share::load_from(&path), share);
 
         // And the file is private to its owner.
-        let mode = std::fs::metadata(&path).expect("metadata").permissions().mode();
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600, "mode {mode:o}");
 
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
@@ -415,11 +418,8 @@ mod tests {
 
         // Enabled but with a secret that cannot be advertised is disabled.
         let stale = scratch("stale");
-        std::fs::write(
-            &stale,
-            br#"{"enabled":true,"peer":"4242","secret":"nope"}"#,
-        )
-        .expect("write");
+        std::fs::write(&stale, br#"{"enabled":true,"peer":"4242","secret":"nope"}"#)
+            .expect("write");
         assert_eq!(Share::load_from(&stale), Share::default());
 
         for path in [&broken, &stale] {
